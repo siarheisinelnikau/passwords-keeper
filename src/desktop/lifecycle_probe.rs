@@ -17,6 +17,10 @@ pub struct Probe {
 #[derive(Clone, Copy, Default)]
 pub struct Stats {
     pub frames: u64,
+    pub launch_splashes: u64,
+    pub tray_splashes: u64,
+    pub egui_requests: u64,
+    pub native_requests: u64,
     pub raster: Duration,
     pub present: Duration,
 }
@@ -66,7 +70,12 @@ impl Probe {
         self.deadline
     }
 
-    pub fn advance(&mut self, stats: Stats, visible: Option<bool>) -> io::Result<Action> {
+    pub fn advance(
+        &mut self,
+        stats: Stats,
+        visible: Option<bool>,
+        causes: &[egui::RepaintCause],
+    ) -> io::Result<Action> {
         let now = Instant::now();
         let (phase, next, seconds, action) = match self.phase {
             Phase::Startup => ("startup", Phase::Visible, 6, Action::Wait),
@@ -76,11 +85,15 @@ impl Probe {
         };
         writeln!(
             self.log,
-            "phase={phase} visible={visible:?} elapsed_ms={} frames={} raster_us={} present_us={}",
+            "phase={phase} visible={visible:?} elapsed_ms={} frames={} raster_us={} present_us={} launch_splashes={} tray_splashes={} egui_requests={} native_requests={} last_repaint_causes={causes:?}",
             now.duration_since(self.since).as_millis(),
             stats.frames - self.prior.frames,
             (stats.raster - self.prior.raster).as_micros(),
             (stats.present - self.prior.present).as_micros(),
+            stats.launch_splashes - self.prior.launch_splashes,
+            stats.tray_splashes - self.prior.tray_splashes,
+            stats.egui_requests - self.prior.egui_requests,
+            stats.native_requests - self.prior.native_requests,
         )?;
         self.phase = next;
         self.since = now;

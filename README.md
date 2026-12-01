@@ -8,6 +8,8 @@ Download the latest published Windows executable and its matching SHA-256 file f
 
 Use **Settings → Updates** to see your version, control startup checks, or check for and install an update. **Hide to tray** locks the open vault and hides the window. Open the app again or select it in the tray to return to the same window.
 
+Use the two splash screen checkboxes in **Settings → Appearance** to control visible launches and reopening from the tray independently. A visible launch shows the splash by default. Launch the executable with `--tray` to start quietly in the notification area.
+
 ## Screenshots
 
 ![Startup screen with the Passwords Keeper keyhole mark](docs/screenshots/launch.png)
@@ -16,7 +18,7 @@ Use **Settings → Updates** to see your version, control startup checks, or che
 
 ![Vault workspace with an example entry and a masked password](docs/screenshots/vault.png)
 
-![Settings in the light theme, showing appearance, security, and updates](docs/screenshots/settings.png)
+![Settings in the light theme, showing both splash controls, security, and updates](docs/screenshots/settings.png)
 
 ## Build and verify
 

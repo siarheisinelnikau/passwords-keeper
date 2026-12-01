@@ -29,9 +29,10 @@ fn main() {
 #[cfg(windows)]
 fn start_desktop(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let settings = passwords_keeper::settings::Settings::path();
-    let Some(primary) = instance::acquire(&settings)? else {
+    let start_in_tray = args.iter().any(|arg| arg == "--tray");
+    let Some(primary) = instance::acquire(&settings, !start_in_tray)? else {
         return Ok(());
     };
     passwords_keeper::updates::cleanup_helper(args);
-    desktop::run(&primary, &settings)
+    desktop::run(&primary, &settings, start_in_tray)
 }

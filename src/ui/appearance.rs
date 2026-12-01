@@ -12,38 +12,38 @@ pub(super) fn apply_style(ctx: &egui::Context, dark: bool, reduced_motion: bool)
     style.visuals.panel_fill = background(dark);
     style.visuals.window_fill = surface(dark);
     style.visuals.extreme_bg_color = if dark {
-        Color32::from_rgb(28, 48, 45)
+        Color32::from_rgb(43, 51, 60)
     } else {
-        Color32::from_rgb(249, 251, 248)
+        Color32::from_rgb(249, 250, 252)
     };
     style.visuals.faint_bg_color = surface(dark);
     style.visuals.override_text_color = Some(if dark {
-        Color32::from_rgb(231, 239, 235)
+        Color32::from_rgb(232, 236, 241)
     } else {
-        Color32::from_rgb(30, 49, 44)
+        Color32::from_rgb(35, 44, 54)
     });
     style.visuals.selection.bg_fill = if dark {
-        Color32::from_rgb(40, 82, 70)
+        Color32::from_rgb(55, 74, 86)
     } else {
-        Color32::from_rgb(195, 228, 213)
+        Color32::from_rgb(215, 225, 233)
     };
     style.visuals.widgets.inactive.bg_fill = if dark {
-        Color32::from_rgb(31, 51, 49)
+        Color32::from_rgb(45, 54, 64)
     } else {
-        Color32::from_rgb(232, 241, 235)
+        Color32::from_rgb(230, 235, 240)
     };
     style.visuals.widgets.hovered.bg_fill = if dark {
-        Color32::from_rgb(43, 69, 64)
+        Color32::from_rgb(55, 66, 78)
     } else {
-        Color32::from_rgb(216, 234, 224)
+        Color32::from_rgb(217, 226, 234)
     };
     style.visuals.widgets.active.bg_fill = style.visuals.selection.bg_fill;
     style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(
         1.,
         if dark {
-            Color32::from_rgb(74, 103, 94)
+            Color32::from_rgb(90, 105, 121)
         } else {
-            Color32::from_rgb(148, 173, 159)
+            Color32::from_rgb(147, 161, 175)
         },
     );
     for widget in [
@@ -79,37 +79,37 @@ pub(super) fn apply_style(ctx: &egui::Context, dark: bool, reduced_motion: bool)
 
 pub(super) fn background(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(16, 28, 27)
+        Color32::from_rgb(24, 28, 33)
     } else {
-        Color32::from_rgb(249, 251, 248)
+        Color32::from_rgb(249, 250, 252)
     }
 }
 pub(super) fn surface(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(23, 39, 36)
+        Color32::from_rgb(32, 38, 45)
     } else {
-        Color32::from_rgb(237, 245, 239)
+        Color32::from_rgb(239, 242, 246)
     }
 }
 pub(super) fn accent(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(35, 91, 71)
+        Color32::from_rgb(62, 89, 81)
     } else {
-        Color32::from_rgb(176, 229, 200)
+        Color32::from_rgb(216, 230, 224)
     }
 }
 pub(super) fn accent_text(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(168, 240, 204)
+        Color32::from_rgb(178, 204, 191)
     } else {
-        Color32::from_rgb(31, 98, 70)
+        Color32::from_rgb(55, 86, 74)
     }
 }
 pub(super) fn muted(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(158, 183, 174)
+        Color32::from_rgb(173, 185, 196)
     } else {
-        Color32::from_rgb(80, 109, 96)
+        Color32::from_rgb(82, 99, 114)
     }
 }
 pub(super) fn draw_mark(ui: &egui::Ui, rect: egui::Rect) {

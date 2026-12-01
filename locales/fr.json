@@ -1,4 +1,7 @@
 {
+  "opening": "Ouverture…",
+  "splash_on_launch": "Afficher l’écran d’accueil au démarrage",
+  "splash_from_tray": "Afficher l’écran d’accueil à l’ouverture depuis la zone de notification",
   "starting": "Démarrage…",
   "tagline": "Vos mots de passe. Votre fichier.",
   "vaults": "Vos coffres",

@@ -35,6 +35,7 @@ impl App {
                     .min_scrolled_height(height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.;
                         ui.heading(RichText::new(t("appearance")).size(21.));
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.prefs.dark, false, t("light"));
@@ -52,6 +53,18 @@ impl App {
                                 }
                             });
                         ui.checkbox(&mut self.prefs.reduced_motion, t("reduced_motion"));
+                        for (enabled, key) in [
+                            (&mut self.prefs.show_splash_on_launch, "splash_on_launch"),
+                            (&mut self.prefs.show_splash_from_tray, "splash_from_tray"),
+                        ] {
+                            let response = ui.checkbox(enabled, t(key));
+                            #[cfg(test)]
+                            ctx.data_mut(|data| {
+                                data.insert_temp(egui::Id::new(key), response.rect);
+                            });
+                            #[cfg(not(test))]
+                            let _ = response;
+                        }
                         ui.add_space(14.);
                         ui.heading(RichText::new(t("security")).size(21.));
                         ui.add(

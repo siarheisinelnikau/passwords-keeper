@@ -21,7 +21,7 @@ pub struct Primary {
     _profile_lock: File,
 }
 
-pub fn acquire(settings: &Path) -> io::Result<Option<Primary>> {
+pub fn acquire(settings: &Path, activate_existing: bool) -> io::Result<Option<Primary>> {
     let profile = settings
         .parent()
         .ok_or_else(|| io::Error::other("Missing settings directory"))?;
@@ -47,7 +47,9 @@ pub fn acquire(settings: &Path) -> io::Result<Option<Primary>> {
             _profile_lock: lock,
         })),
         Err(TryLockError::WouldBlock) => {
-            signal(&activation)?;
+            if activate_existing {
+                signal(&activation)?;
+            }
             Ok(None)
         }
         Err(TryLockError::Error(error)) => Err(error),
@@ -159,7 +161,7 @@ mod tests {
         let dir =
             std::path::PathBuf::from(std::env::var_os("PASSWORDS_KEEPER_TEST_PROFILE").unwrap());
         let id = std::env::var("PASSWORDS_KEEPER_TEST_PROBE").unwrap();
-        let primary = acquire(&dir.join("settings.json")).unwrap();
+        let primary = acquire(&dir.join("settings.json"), id != "quiet").unwrap();
         let state = if primary.is_some() {
             "primary"
         } else {
@@ -210,7 +212,7 @@ mod tests {
         restarted.0.wait().unwrap();
 
         let settings = dir.join("settings.json");
-        let primary = acquire(&settings).unwrap().unwrap();
+        let primary = acquire(&settings, true).unwrap().unwrap();
         let mut duplicate = spawn(dir, "duplicate");
         assert!(wait_for(|| duplicate.0.try_wait().unwrap()).success());
         assert!(dir.join("duplicate.secondary").is_file());
@@ -221,6 +223,13 @@ mod tests {
             })
             .unwrap();
         receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut quiet = spawn(dir, "quiet");
+        assert!(wait_for(|| quiet.0.try_wait().unwrap()).success());
+        assert!(dir.join("quiet.secondary").is_file());
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_millis(250)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
         assert!(!settings.exists());
     }
 }

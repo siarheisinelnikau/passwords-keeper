@@ -1,4 +1,7 @@
 {
+  "opening": "Abriendo…",
+  "splash_on_launch": "Mostrar la pantalla de inicio al iniciar",
+  "splash_from_tray": "Mostrar la pantalla de inicio al abrir desde la bandeja",
   "starting": "Iniciando…",
   "tagline": "Tus contraseñas. Tu archivo.",
   "vaults": "Tus bóvedas",

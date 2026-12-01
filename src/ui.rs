@@ -28,6 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub enum Event {
     Initialize,
+    Activate,
     Repaint(Instant),
     Worker(Response),
     System(SystemEvent),
@@ -51,6 +52,11 @@ pub enum Event {
     PreferencesSaved(bool),
     InstallFinished(bool),
     Paste(u64, Secret),
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Splash {
+    Launch,
+    Tray,
 }
 #[derive(Clone, Copy)]
 enum Next {
@@ -233,7 +239,7 @@ impl App {
     fn t(&self, key: &str) -> String {
         i18n::text(self.prefs.language, key).into()
     }
-    pub fn show_launch(&self, ctx: &egui::Context) {
+    pub fn show_splash(&self, ctx: &egui::Context, splash: Splash) {
         self.apply_style(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
@@ -242,7 +248,11 @@ impl App {
                 draw_mark(ui, rect);
                 ui.add_space(16.);
                 ui.heading(RichText::new("Passwords Keeper").size(34.).strong());
-                ui.label(RichText::new(self.t("starting")).color(muted(self.prefs.dark)));
+                let caption = match splash {
+                    Splash::Launch => "starting",
+                    Splash::Tray => "opening",
+                };
+                ui.label(RichText::new(self.t(caption)).color(muted(self.prefs.dark)));
             });
         });
     }
@@ -1324,6 +1334,60 @@ mod tests {
                 }
             },
         );
+    }
+    #[test]
+    fn splash_checkboxes_save_independently_and_preserve_legacy_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"dark":false,"reduced_motion":true,"startup_updates":false,"idle_minutes":11}"#,
+        )
+        .unwrap();
+        let (sender, _commands) = mpsc::channel();
+        let initial = Settings::load(&path);
+        assert!(initial.show_splash_on_launch);
+        assert!(!initial.show_splash_from_tray);
+        for (checkbox, launch, tray) in [
+            ("splash_on_launch", false, false),
+            ("splash_from_tray", false, true),
+            ("splash_on_launch", true, true),
+            ("splash_from_tray", true, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(sender.clone(), Settings::load(&path));
+            app.settings_open = true;
+            for _ in 0..3 {
+                settings_frame(&mut app, &ctx, vec![]);
+            }
+            let position = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(checkbox)))
+                .unwrap()
+                .center();
+            let mouse = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            settings_frame(
+                &mut app,
+                &ctx,
+                vec![egui::Event::PointerMoved(position), mouse(true)],
+            );
+            settings_frame(&mut app, &ctx, vec![mouse(false)]);
+            let [Effect::SavePreferences(prefs)] = app.effects.as_slice() else {
+                panic!("Changing a splash checkbox must queue one preferences save");
+            };
+            prefs.save(&path).unwrap();
+            let saved = Settings::load(&path);
+            assert_eq!(saved.show_splash_on_launch, launch);
+            assert_eq!(saved.show_splash_from_tray, tray);
+            assert!(!saved.dark);
+            assert!(saved.reduced_motion);
+            assert!(!saved.startup_updates);
+            assert_eq!(saved.idle_minutes, 11);
+        }
     }
     #[test]
     fn settings_close_button_and_escape_remain_closed() {

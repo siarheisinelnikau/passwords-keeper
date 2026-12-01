@@ -1,4 +1,7 @@
 {
+  "opening": "Opening…",
+  "splash_on_launch": "Show splash screen on launch",
+  "splash_from_tray": "Show splash screen when opening from tray",
   "starting": "Starting…",
   "tagline": "Your passwords. Your file.",
   "vaults": "Your vaults",

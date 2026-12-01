@@ -1,6 +1,6 @@
 //! Captures the real views through the CPU renderer using an in-memory demo.
 
-use super::{App, Event, Response, Settings};
+use super::{App, Event, Response, Settings, Splash};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use flate2::{Compression, Crc, write::ZlibEncoder};
 use passwords_keeper::vault::{Catalog, EntryDraft, EntrySummary, GroupSummary};
@@ -48,7 +48,7 @@ fn capture_screens() {
                 },
                 |ctx| {
                     if name == "launch" {
-                        app.show_launch(ctx);
+                        app.show_splash(ctx, Splash::Launch);
                     } else {
                         app.show(ctx);
                     }

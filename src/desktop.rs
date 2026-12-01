@@ -2,7 +2,7 @@ mod lifecycle_probe;
 
 use crate::{
     instance::Primary,
-    ui::{App, Effect, Event, appearance::ICON_RGBA},
+    ui::{App, Effect, Event, Splash, appearance::ICON_RGBA},
 };
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use lifecycle_probe::{Action, Probe, Stats};
@@ -25,21 +25,26 @@ use winit::{
     window::{Window, WindowId},
 };
 
-pub fn run(primary: &Primary, settings: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    primary: &Primary,
+    settings: &Path,
+    start_in_tray: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let probe = Probe::from_args()?;
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let activation_proxy = proxy.clone();
     let _activation = primary.listen(move || {
-        let _ =
-            activation_proxy.send_event(Event::System(passwords_keeper::native::SystemEvent::Open));
+        let _ = activation_proxy.send_event(Event::Activate);
     })?;
     let response_proxy = proxy.clone();
     let worker = service::spawn(move |response| {
         let _ = response_proxy.send_event(Event::Worker(response));
     });
     let prefs = Settings::load(settings);
-    let app = App::new(worker.sender.clone(), prefs);
+    let splash = (!start_in_tray && prefs.show_splash_on_launch).then_some(Splash::Launch);
+    let mut app = App::new(worker.sender.clone(), prefs);
+    app.visible = !start_in_tray;
     let context = egui::Context::default();
     let wake_proxy = proxy.clone();
     context.set_request_repaint_callback(move |info| {
@@ -63,10 +68,15 @@ pub fn run(primary: &Primary, settings: &Path) -> Result<(), Box<dyn std::error:
         clipboard_worker: None,
         preferences,
         launching: true,
+        splash,
         probe,
         repaint: None,
         occluded: false,
         frames: 0,
+        launch_splashes: 0,
+        tray_splashes: 0,
+        egui_requests: 0,
+        native_requests: 0,
         raster_time: Duration::ZERO,
         present_time: Duration::ZERO,
         diagnostics: std::env::args().any(|a| a == "--diagnostics"),
@@ -93,8 +103,13 @@ struct Desktop {
     clipboard_worker: Option<service::ClipboardWorker>,
     preferences: crate::preferences_worker::PreferencesWorker,
     launching: bool,
+    splash: Option<Splash>,
     probe: Option<Probe>,
     frames: u64,
+    launch_splashes: u64,
+    tray_splashes: u64,
+    egui_requests: u64,
+    native_requests: u64,
     raster_time: Duration,
     present_time: Duration,
     diagnostics: bool,
@@ -228,6 +243,7 @@ impl Desktop {
                 }
                 Effect::Hide => {
                     self.app.visible = false;
+                    self.splash = None;
                     self.repaint = None;
                     if let Some(window) = &self.window {
                         window.set_visible(false);
@@ -272,9 +288,10 @@ impl Desktop {
                 .events
                 .push(egui::Event::Paste(std::mem::take(&mut secret.0)));
         }
+        let splash = self.splash.take();
         let mut output = self.ctx.run(input, |ctx| {
-            if self.launching {
-                self.app.show_launch(ctx);
+            if let Some(splash) = splash {
+                self.app.show_splash(ctx, splash);
             } else {
                 self.app.show(ctx);
             }
@@ -317,6 +334,14 @@ impl Desktop {
         buffer.present()?;
         self.present_time += present.elapsed();
         self.frames += 1;
+        match splash {
+            Some(Splash::Launch) => self.launch_splashes += 1,
+            Some(Splash::Tray) => {
+                self.tray_splashes += 1;
+                self.redraw();
+            }
+            None => {}
+        }
         if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT)
             && root.repaint_delay < Duration::from_secs(3600)
         {
@@ -336,6 +361,7 @@ impl ApplicationHandler<Event> for Desktop {
         let icon = winit::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok();
         let attributes = Window::default_attributes()
             .with_title("Passwords Keeper")
+            .with_visible(self.app.visible)
             .with_inner_size(winit::dpi::LogicalSize::new(1160., 780.))
             .with_min_inner_size(winit::dpi::LogicalSize::new(980., 640.))
             .with_window_icon(icon);
@@ -392,14 +418,26 @@ impl ApplicationHandler<Event> for Desktop {
         }
         if let Event::Repaint(when) = event {
             if self.app.visible && !self.occluded {
+                self.egui_requests += 1;
                 self.repaint = Some(self.repaint.map_or(when, |old| old.min(when)));
             }
             return;
         }
-        let show = matches!(
+        let from_tray = matches!(
             &event,
             Event::System(passwords_keeper::native::SystemEvent::Open)
         );
+        let show = from_tray || matches!(&event, Event::Activate);
+        if from_tray
+            && self.app.prefs.show_splash_from_tray
+            && (!self.app.visible
+                || self
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.is_minimized() == Some(true)))
+        {
+            self.splash = Some(Splash::Tray);
+        }
         self.app.event(event, &self.ctx);
         if show {
             self.occluded = false;
@@ -468,6 +506,7 @@ impl ApplicationHandler<Event> for Desktop {
         if let (Some(state), Some(window)) = (&mut self.state, &self.window) {
             let response = state.on_window_event(window, &event);
             if response.repaint {
+                self.native_requests += 1;
                 self.redraw();
             }
         }
@@ -478,11 +517,15 @@ impl ApplicationHandler<Event> for Desktop {
         {
             let stats = Stats {
                 frames: self.frames,
+                launch_splashes: self.launch_splashes,
+                tray_splashes: self.tray_splashes,
+                egui_requests: self.egui_requests,
+                native_requests: self.native_requests,
                 raster: self.raster_time,
                 present: self.present_time,
             };
             let visible = self.window.as_ref().and_then(|window| window.is_visible());
-            match probe.advance(stats, visible) {
+            match probe.advance(stats, visible, &self.ctx.repaint_causes()) {
                 Ok(Action::Wait) => {}
                 Ok(Action::Hide) => {
                     self.app.effects.push(Effect::Hide);
