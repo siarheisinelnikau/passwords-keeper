@@ -13,11 +13,13 @@ fn capture_screens() {
     let output = std::env::var_os("PASSWORDS_KEEPER_CAPTURE_DIR").unwrap();
     let output = Path::new(&output);
     fs::create_dir_all(output).unwrap();
-    for (name, width, height, dark) in [
-        ("launch", 1160, 780, true),
-        ("home", 1160, 780, true),
-        ("vault", 1160, 780, true),
-        ("settings", 980, 740, false),
+    for (name, width, height, dark, splash) in [
+        ("launch-start", 1160, 780, true, Some(0.)),
+        ("launch", 1160, 780, true, Some(0.73)),
+        ("launch-handoff", 1160, 780, true, Some(0.92)),
+        ("home", 1160, 780, true, None),
+        ("vault", 1160, 780, true, None),
+        ("settings", 980, 740, false, None),
     ] {
         let ctx = egui::Context::default();
         let (sender, _commands) = mpsc::channel();
@@ -47,8 +49,8 @@ fn capture_screens() {
                     ..Default::default()
                 },
                 |ctx| {
-                    if name == "launch" {
-                        app.show_splash(ctx, Splash::Launch);
+                    if let Some(progress) = splash {
+                        app.show_splash(ctx, Splash::Launch, progress);
                     } else {
                         app.show(ctx);
                     }

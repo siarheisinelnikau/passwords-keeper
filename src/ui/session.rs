@@ -347,7 +347,7 @@ impl App {
                 SystemEvent::Open => self.visible = true,
                 SystemEvent::Quit => self.ask_quit(),
             },
-            Event::Initialize
+            Event::Initialized(_)
             | Event::Repaint(_)
             | Event::PreferencesSaved(true)
             | Event::Paste(_, _) => {}

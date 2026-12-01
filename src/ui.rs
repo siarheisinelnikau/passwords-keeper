@@ -1,6 +1,7 @@
 pub(crate) mod appearance;
 mod preferences;
 mod session;
+mod splash;
 use appearance::{accent, accent_text, background, draw_mark, muted, surface};
 use egui::{self, Color32, RichText, Vec2};
 use passwords_keeper::{
@@ -27,7 +28,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 pub enum Event {
-    Initialize,
+    Initialized(std::io::Result<passwords_keeper::native::Monitor>),
     Activate,
     Repaint(Instant),
     Worker(Response),
@@ -239,24 +240,6 @@ impl App {
     fn t(&self, key: &str) -> String {
         i18n::text(self.prefs.language, key).into()
     }
-    pub fn show_splash(&self, ctx: &egui::Context, splash: Splash) {
-        self.apply_style(ctx);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(((ui.available_height() - 172.) / 2.).max(0.));
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(88.), egui::Sense::hover());
-                draw_mark(ui, rect);
-                ui.add_space(16.);
-                ui.heading(RichText::new("Passwords Keeper").size(34.).strong());
-                let caption = match splash {
-                    Splash::Launch => "starting",
-                    Splash::Tray => "opening",
-                };
-                ui.label(RichText::new(self.t(caption)).color(muted(self.prefs.dark)));
-            });
-        });
-    }
-
     pub fn show(&mut self, ctx: &egui::Context) {
         self.apply_style(ctx);
         let language = self.prefs.language;

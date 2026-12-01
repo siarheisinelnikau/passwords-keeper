@@ -10,9 +10,11 @@ Use **Settings → Updates** to see your version, control startup checks, or che
 
 Use the two splash screen checkboxes in **Settings → Appearance** to control visible launches and reopening from the tray independently. A visible launch shows the splash by default. Launch the executable with `--tray` to start quietly in the notification area.
 
+Click, tap, or press a key to skip the vault animation. **Reduce motion** opens the app immediately.
+
 ## Screenshots
 
-![Startup screen with the Passwords Keeper keyhole mark](docs/screenshots/launch.png)
+![Startup animation with the steel vault doors open around masked password cards](docs/screenshots/launch.png)
 
 ![Home screen with Open vault and Create vault actions](docs/screenshots/home.png)
 

@@ -1,3 +1,4 @@
+mod intro_capture;
 mod lifecycle_probe;
 
 use crate::{
@@ -25,6 +26,62 @@ use winit::{
     window::{Window, WindowId},
 };
 
+// Brief, frame-paced motion gives the software renderer time to return to the event loop.
+const SPLASH_DURATION: Duration = Duration::from_millis(1240);
+const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(32);
+
+struct Intro {
+    kind: Splash,
+    first_presented: Option<Instant>,
+    redraw_at: Option<Instant>,
+    revealed: bool,
+}
+
+#[derive(Default)]
+struct WindowChanges {
+    size: Option<winit::dpi::PhysicalSize<u32>>,
+    cursor: Option<winit::dpi::PhysicalPosition<f64>>,
+}
+
+impl WindowChanges {
+    fn changed(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::Resized(size) => self.size.replace(*size) != Some(*size),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor.replace(*position) != Some(*position)
+            }
+            WindowEvent::CursorEntered { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::ScaleFactorChanged { .. } => {
+                self.cursor = None;
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+impl Intro {
+    fn new(kind: Splash) -> Self {
+        Self {
+            kind,
+            first_presented: None,
+            redraw_at: None,
+            revealed: false,
+        }
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        self.first_presented.map_or(0., |first| {
+            now.duration_since(first).as_secs_f32() / SPLASH_DURATION.as_secs_f32()
+        })
+    }
+
+    fn handoff(self, reason: &'static str) -> Option<(Splash, Instant, &'static str)> {
+        self.first_presented.map(|first| (self.kind, first, reason))
+    }
+}
+
 pub fn run(
     primary: &Primary,
     settings: &Path,
@@ -42,7 +99,8 @@ pub fn run(
         let _ = response_proxy.send_event(Event::Worker(response));
     });
     let prefs = Settings::load(settings);
-    let splash = (!start_in_tray && prefs.show_splash_on_launch).then_some(Splash::Launch);
+    let splash = (!start_in_tray && prefs.show_splash_on_launch && !prefs.reduced_motion)
+        .then(|| Intro::new(Splash::Launch));
     let mut app = App::new(worker.sender.clone(), prefs);
     app.visible = !start_in_tray;
     let context = egui::Context::default();
@@ -60,6 +118,7 @@ pub fn run(
         window: None,
         buffer_context: None,
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+        window_changes: WindowChanges::default(),
         ctx: context,
         app,
         proxy,
@@ -67,8 +126,8 @@ pub fn run(
         worker: Some(worker),
         clipboard_worker: None,
         preferences,
-        launching: true,
         splash,
+        splash_handoff: None,
         probe,
         repaint: None,
         occluded: false,
@@ -93,6 +152,7 @@ struct Desktop {
     window: Option<Arc<Window>>,
     buffer_context: Option<softbuffer::Context<Arc<Window>>>,
     renderer: EguiSoftwareRender,
+    window_changes: WindowChanges,
     ctx: egui::Context,
     app: App,
     proxy: EventLoopProxy<Event>,
@@ -102,8 +162,8 @@ struct Desktop {
     worker: Option<service::VaultWorker>,
     clipboard_worker: Option<service::ClipboardWorker>,
     preferences: crate::preferences_worker::PreferencesWorker,
-    launching: bool,
-    splash: Option<Splash>,
+    splash: Option<Intro>,
+    splash_handoff: Option<(Splash, Instant, &'static str)>,
     probe: Option<Probe>,
     frames: u64,
     launch_splashes: u64,
@@ -117,11 +177,23 @@ struct Desktop {
     pending_paste: Option<(u64, passwords_keeper::security::Secret)>,
 }
 impl Desktop {
-    fn initialize(&mut self) -> std::io::Result<()> {
+    fn start_monitor(&self) -> std::io::Result<()> {
         let proxy = self.proxy.clone();
-        let monitor = Monitor::start(self.app.prefs.language, move |action| {
-            let _ = proxy.send_event(Event::System(action));
-        })?;
+        let system_proxy = proxy.clone();
+        let language = self.app.prefs.language;
+        std::thread::Builder::new()
+            .name("desktop-startup".into())
+            .spawn(move || {
+                let result = Monitor::start(language, move |action| {
+                    let _ = system_proxy.send_event(Event::System(action));
+                });
+                let _ = proxy.send_event(Event::Initialized(result));
+            })?;
+        Ok(())
+    }
+
+    fn install_monitor(&mut self, monitor: Monitor) {
+        monitor.set_language(self.app.prefs.language);
         let proxy = self.proxy.clone();
         let paste_proxy = self.proxy.clone();
         let clipboard_worker = service::spawn_clipboard(
@@ -139,8 +211,10 @@ impl Desktop {
         self.app.clipboard = Some(clipboard_worker.sender.clone());
         self.clipboard_worker = Some(clipboard_worker);
         self.monitor = Some(monitor);
-        self.launching = false;
-        Ok(())
+    }
+
+    fn dismiss_splash(&mut self, reason: &'static str) {
+        self.splash_handoff = self.splash.take().and_then(|intro| intro.handoff(reason));
     }
 
     fn redraw(&self) {
@@ -244,7 +318,9 @@ impl Desktop {
                 Effect::Hide => {
                     self.app.visible = false;
                     self.splash = None;
+                    self.splash_handoff = None;
                     self.repaint = None;
+                    self.window_changes.cursor = None;
                     if let Some(window) = &self.window {
                         window.set_visible(false);
                     }
@@ -288,10 +364,29 @@ impl Desktop {
                 .events
                 .push(egui::Event::Paste(std::mem::take(&mut secret.0)));
         }
-        let splash = self.splash.take();
+        let now = Instant::now();
+        let splash = self
+            .splash
+            .as_ref()
+            .map(|intro| (intro.kind, intro.progress(now)));
+        let splash = match splash {
+            Some((_, progress)) if progress >= 1. => {
+                self.splash_handoff = self
+                    .splash
+                    .take()
+                    .and_then(|intro| intro.handoff("complete"));
+                None
+            }
+            frame => frame,
+        };
+        if splash.is_some() {
+            // The intro handles input dismissal at the window boundary. Keep hover
+            // and wheel events from scheduling more passes on the covered UI.
+            input.events.clear();
+        }
         let mut output = self.ctx.run(input, |ctx| {
-            if let Some(splash) = splash {
-                self.app.show_splash(ctx, splash);
+            if let Some((kind, progress)) = splash {
+                self.app.show_splash(ctx, kind, progress);
             } else {
                 self.app.show(ctx);
             }
@@ -329,27 +424,57 @@ impl Desktop {
             &output.textures_delta,
             output.pixels_per_point,
         );
+        let capture = if self.probe.as_ref().is_some_and(Probe::is_capturing)
+            && (matches!(splash, Some((Splash::Launch, _)))
+                || matches!(self.splash_handoff, Some((Splash::Launch, _, _))))
+        {
+            Some(bytemuck::cast_slice(pixels).to_vec())
+        } else {
+            None
+        };
         self.raster_time += start.elapsed();
         let present = Instant::now();
         buffer.present()?;
         self.present_time += present.elapsed();
         self.frames += 1;
-        match splash {
-            Some(Splash::Launch) => self.launch_splashes += 1,
-            Some(Splash::Tray) => {
-                self.tray_splashes += 1;
-                self.redraw();
+        let presented_at = Instant::now();
+        if let Some(pixels) = capture
+            && let Some(probe) = &mut self.probe
+        {
+            probe.capture(presented_at, size, pixels, splash.is_none())?;
+        }
+        if let Some((kind, progress)) = splash
+            && let Some(intro) = &mut self.splash
+        {
+            let first = *intro.first_presented.get_or_insert_with(|| {
+                match kind {
+                    Splash::Launch => self.launch_splashes += 1,
+                    Splash::Tray => self.tray_splashes += 1,
+                }
+                if let Some(probe) = &mut self.probe {
+                    probe.splash(kind, "first", Duration::ZERO);
+                }
+                presented_at
+            });
+            if progress >= 0.62 && !intro.revealed {
+                intro.revealed = true;
+                if let Some(probe) = &mut self.probe {
+                    probe.splash(kind, "reveal", presented_at.duration_since(first));
+                }
             }
-            None => {}
+            intro.redraw_at =
+                Some((presented_at + SPLASH_FRAME_INTERVAL).min(first + SPLASH_DURATION));
+        } else if let Some((kind, start, reason)) = self.splash_handoff.take()
+            && let Some(probe) = &mut self.probe
+        {
+            probe.splash(kind, reason, presented_at.duration_since(start));
         }
         if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT)
             && root.repaint_delay < Duration::from_secs(3600)
         {
             self.repaint = Some(Instant::now() + root.repaint_delay);
         }
-        if !self.launching {
-            self.effects(event_loop);
-        }
+        self.effects(event_loop);
         Ok(())
     }
 }
@@ -380,6 +505,7 @@ impl ApplicationHandler<Event> for Desktop {
             self.surface = Some(surface);
             self.buffer_context = Some(buffer_context);
             self.window = Some(window);
+            self.start_monitor()?;
             self.frame(event_loop)
         })();
         if let Err(error) = setup {
@@ -394,19 +520,19 @@ impl ApplicationHandler<Event> for Desktop {
                 "renderer=egui_software_backend; presentation=softbuffer/Win32; scheduling=event-driven"
             );
         }
-        let _ = self.proxy.send_event(Event::Initialize);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
-        if matches!(event, Event::Initialize) {
-            if let Err(error) = self.initialize() {
-                passwords_keeper::native::error_dialog(&format!(
-                    "The desktop could not be initialized: {error}"
-                ));
-                event_loop.exit();
-                return;
+        if let Event::Initialized(result) = event {
+            match result {
+                Ok(monitor) => self.install_monitor(monitor),
+                Err(error) => {
+                    passwords_keeper::native::error_dialog(&format!(
+                        "The desktop could not be initialized: {error}"
+                    ));
+                    event_loop.exit();
+                }
             }
             self.effects(event_loop);
-            self.redraw();
             return;
         }
         if let Event::Paste(epoch, secret) = event {
@@ -430,13 +556,14 @@ impl ApplicationHandler<Event> for Desktop {
         let show = from_tray || matches!(&event, Event::Activate);
         if from_tray
             && self.app.prefs.show_splash_from_tray
+            && !self.app.prefs.reduced_motion
             && (!self.app.visible
                 || self
                     .window
                     .as_ref()
                     .is_some_and(|window| window.is_minimized() == Some(true)))
         {
-            self.splash = Some(Splash::Tray);
+            self.splash = Some(Intro::new(Splash::Tray));
         }
         self.app.event(event, &self.ctx);
         if show {
@@ -447,9 +574,7 @@ impl ApplicationHandler<Event> for Desktop {
                 window.focus_window();
             }
         }
-        if !self.launching {
-            self.effects(event_loop);
-        }
+        self.effects(event_loop);
         self.redraw();
     }
     fn window_event(
@@ -458,6 +583,14 @@ impl ApplicationHandler<Event> for Desktop {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.splash.is_some() && dismisses_splash(&event) {
+            self.dismiss_splash("skip");
+            self.redraw();
+            return;
+        }
+        if !self.window_changes.changed(&event) {
+            return;
+        }
         match &event {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. }
@@ -482,6 +615,8 @@ impl ApplicationHandler<Event> for Desktop {
                 self.occluded = *value;
                 if *value {
                     self.repaint = None;
+                    self.splash = None;
+                    self.splash_handoff = None;
                 } else {
                     self.redraw();
                 }
@@ -506,6 +641,9 @@ impl ApplicationHandler<Event> for Desktop {
         if let (Some(state), Some(window)) = (&mut self.state, &self.window) {
             let response = state.on_window_event(window, &event);
             if response.repaint {
+                if let Some(probe) = &mut self.probe {
+                    probe.native_event(egui_winit::short_window_event_description(&event));
+                }
                 self.native_requests += 1;
                 self.redraw();
             }
@@ -527,6 +665,10 @@ impl ApplicationHandler<Event> for Desktop {
             let visible = self.window.as_ref().and_then(|window| window.is_visible());
             match probe.advance(stats, visible, &self.ctx.repaint_causes()) {
                 Ok(Action::Wait) => {}
+                Ok(Action::SkipSplash) => {
+                    self.dismiss_splash("skip");
+                    self.redraw();
+                }
                 Ok(Action::Hide) => {
                     self.app.effects.push(Effect::Hide);
                     self.effects(event_loop);
@@ -546,6 +688,12 @@ impl ApplicationHandler<Event> for Desktop {
             self.effects(event_loop);
             self.redraw();
         }
+        if let Some(intro) = &mut self.splash
+            && intro.redraw_at.is_some_and(|when| Instant::now() >= when)
+        {
+            intro.redraw_at = None;
+            self.redraw();
+        }
         if self.repaint.is_some_and(|when| Instant::now() >= when) {
             self.repaint = None;
             self.redraw();
@@ -558,6 +706,7 @@ impl ApplicationHandler<Event> for Desktop {
         if let Some(deadline) = [
             self.app.deadline(),
             redraw,
+            self.splash.as_ref().and_then(|intro| intro.redraw_at),
             self.probe.as_ref().map(Probe::deadline),
         ]
         .into_iter()
@@ -582,5 +731,30 @@ impl ApplicationHandler<Event> for Desktop {
                 self.present_time.as_millis()
             );
         }
+    }
+}
+
+fn dismisses_splash(event: &WindowEvent) -> bool {
+    match event {
+        WindowEvent::KeyboardInput { event, .. } => event.state.is_pressed() && !event.repeat,
+        WindowEvent::MouseInput { state, .. } => state.is_pressed(),
+        WindowEvent::Touch(touch) => touch.phase == winit::event::TouchPhase::Started,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn unchanged_resize_messages_do_not_request_repaint() {
+        let mut changes = WindowChanges::default();
+        let size = WindowEvent::Resized(PhysicalSize::new(1160, 780));
+        assert!(changes.changed(&size));
+        assert!(!changes.changed(&size));
+        assert!(changes.changed(&WindowEvent::Resized(PhysicalSize::new(980, 640))));
+        assert!(changes.changed(&size));
     }
 }

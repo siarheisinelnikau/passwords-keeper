@@ -1,4 +1,5 @@
 {
+  "skip_splash": "Haz clic o pulsa una tecla para omitir",
   "opening": "Abriendo…",
   "splash_on_launch": "Mostrar la pantalla de inicio al iniciar",
   "splash_from_tray": "Mostrar la pantalla de inicio al abrir desde la bandeja",
