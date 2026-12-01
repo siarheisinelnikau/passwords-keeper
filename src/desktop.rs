@@ -1,4 +1,7 @@
-use crate::ui::{App, Effect, Event};
+use crate::{
+    instance::Primary,
+    ui::{App, Effect, Event},
+};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use passwords_keeper::{
     native::{Monitor, WindowsClipboard},
@@ -8,6 +11,7 @@ use passwords_keeper::{
 };
 use std::{
     num::NonZeroU32,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,14 +22,19 @@ use winit::{
     window::{Window, WindowId},
 };
 
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(primary: &Primary, settings: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let activation_proxy = proxy.clone();
+    let _activation = primary.listen(move || {
+        let _ =
+            activation_proxy.send_event(Event::System(passwords_keeper::native::SystemEvent::Open));
+    })?;
     let response_proxy = proxy.clone();
     let worker = service::spawn(move |response| {
         let _ = response_proxy.send_event(Event::Worker(response));
     });
-    let prefs = Settings::load(&Settings::path());
+    let prefs = Settings::load(settings);
     let app = App::new(worker.sender.clone(), prefs);
     let context = egui::Context::default();
     let wake_proxy = proxy.clone();

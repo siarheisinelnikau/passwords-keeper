@@ -2,6 +2,8 @@
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod instance;
+#[cfg(windows)]
 mod preferences_worker;
 #[cfg(windows)]
 mod ui;
@@ -16,11 +18,20 @@ fn main() {
         }
         Ok(false) => {}
     }
-    passwords_keeper::updates::cleanup_helper(&args);
     #[cfg(windows)]
-    if let Err(error) = desktop::run() {
+    if let Err(error) = start_desktop(&args) {
         passwords_keeper::native::error_dialog(&error.to_string());
     }
     #[cfg(not(windows))]
     eprintln!("Passwords Keeper currently supports Windows only.");
+}
+
+#[cfg(windows)]
+fn start_desktop(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = passwords_keeper::settings::Settings::path();
+    let Some(primary) = instance::acquire(&settings)? else {
+        return Ok(());
+    };
+    passwords_keeper::updates::cleanup_helper(args);
+    desktop::run(&primary, &settings)
 }
