@@ -1,8 +1,11 @@
+mod lifecycle_probe;
+
 use crate::{
     instance::Primary,
-    ui::{App, Effect, Event},
+    ui::{App, Effect, Event, appearance::ICON_RGBA},
 };
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+use lifecycle_probe::{Action, Probe, Stats};
 use passwords_keeper::{
     native::{Monitor, WindowsClipboard},
     service,
@@ -23,6 +26,7 @@ use winit::{
 };
 
 pub fn run(primary: &Primary, settings: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let probe = Probe::from_args()?;
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let activation_proxy = proxy.clone();
@@ -58,6 +62,8 @@ pub fn run(primary: &Primary, settings: &Path) -> Result<(), Box<dyn std::error:
         worker: Some(worker),
         clipboard_worker: None,
         preferences,
+        launching: true,
+        probe,
         repaint: None,
         occluded: false,
         frames: 0,
@@ -86,6 +92,8 @@ struct Desktop {
     worker: Option<service::VaultWorker>,
     clipboard_worker: Option<service::ClipboardWorker>,
     preferences: crate::preferences_worker::PreferencesWorker,
+    launching: bool,
+    probe: Option<Probe>,
     frames: u64,
     raster_time: Duration,
     present_time: Duration,
@@ -94,6 +102,32 @@ struct Desktop {
     pending_paste: Option<(u64, passwords_keeper::security::Secret)>,
 }
 impl Desktop {
+    fn initialize(&mut self) -> std::io::Result<()> {
+        let proxy = self.proxy.clone();
+        let monitor = Monitor::start(self.app.prefs.language, move |action| {
+            let _ = proxy.send_event(Event::System(action));
+        })?;
+        let proxy = self.proxy.clone();
+        let paste_proxy = self.proxy.clone();
+        let clipboard_worker = service::spawn_clipboard(
+            WindowsClipboard::new(monitor.hwnd),
+            move || {
+                let _ = proxy.send_event(Event::ClipboardError);
+            },
+            move |epoch, text| {
+                let _ = paste_proxy.send_event(Event::Paste(
+                    epoch,
+                    passwords_keeper::security::Secret((*text).clone()),
+                ));
+            },
+        );
+        self.app.clipboard = Some(clipboard_worker.sender.clone());
+        self.clipboard_worker = Some(clipboard_worker);
+        self.monitor = Some(monitor);
+        self.launching = false;
+        Ok(())
+    }
+
     fn redraw(&self) {
         if self.app.visible
             && !self.occluded
@@ -238,7 +272,13 @@ impl Desktop {
                 .events
                 .push(egui::Event::Paste(std::mem::take(&mut secret.0)));
         }
-        let mut output = self.ctx.run(input, |ctx| self.app.show(ctx));
+        let mut output = self.ctx.run(input, |ctx| {
+            if self.launching {
+                self.app.show_launch(ctx);
+            } else {
+                self.app.show(ctx);
+            }
+        });
         let mut commands = Vec::new();
         for command in std::mem::take(&mut output.platform_output.commands) {
             if let egui::OutputCommand::CopyText(text) = command {
@@ -282,7 +322,9 @@ impl Desktop {
         {
             self.repaint = Some(Instant::now() + root.repaint_delay);
         }
-        self.effects(event_loop);
+        if !self.launching {
+            self.effects(event_loop);
+        }
         Ok(())
     }
 }
@@ -291,9 +333,7 @@ impl ApplicationHandler<Event> for Desktop {
         if self.window.is_some() {
             return;
         }
-        let icon =
-            winit::window::Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64)
-                .ok();
+        let icon = winit::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok();
         let attributes = Window::default_attributes()
             .with_title("Passwords Keeper")
             .with_inner_size(winit::dpi::LogicalSize::new(1160., 780.))
@@ -314,28 +354,7 @@ impl ApplicationHandler<Event> for Desktop {
             self.surface = Some(surface);
             self.buffer_context = Some(buffer_context);
             self.window = Some(window);
-            let proxy = self.proxy.clone();
-            let monitor = Monitor::start(self.app.prefs.language, move |action| {
-                let _ = proxy.send_event(Event::System(action));
-            })?;
-            let proxy = self.proxy.clone();
-            let paste_proxy = self.proxy.clone();
-            let clipboard_worker = service::spawn_clipboard(
-                WindowsClipboard::new(monitor.hwnd),
-                move || {
-                    let _ = proxy.send_event(Event::ClipboardError);
-                },
-                move |epoch, text| {
-                    let _ = paste_proxy.send_event(Event::Paste(
-                        epoch,
-                        passwords_keeper::security::Secret((*text).clone()),
-                    ));
-                },
-            );
-            self.app.clipboard = Some(clipboard_worker.sender.clone());
-            self.clipboard_worker = Some(clipboard_worker);
-            self.monitor = Some(monitor);
-            Ok(())
+            self.frame(event_loop)
         })();
         if let Err(error) = setup {
             passwords_keeper::native::error_dialog(&format!(
@@ -349,10 +368,21 @@ impl ApplicationHandler<Event> for Desktop {
                 "renderer=egui_software_backend; presentation=softbuffer/Win32; scheduling=event-driven"
             );
         }
-        self.effects(event_loop);
-        self.redraw();
+        let _ = self.proxy.send_event(Event::Initialize);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        if matches!(event, Event::Initialize) {
+            if let Err(error) = self.initialize() {
+                passwords_keeper::native::error_dialog(&format!(
+                    "The desktop could not be initialized: {error}"
+                ));
+                event_loop.exit();
+                return;
+            }
+            self.effects(event_loop);
+            self.redraw();
+            return;
+        }
         if let Event::Paste(epoch, secret) = event {
             if epoch == self.app.privacy_epoch && self.app.visible {
                 self.pending_paste = Some((epoch, secret));
@@ -379,7 +409,9 @@ impl ApplicationHandler<Event> for Desktop {
                 window.focus_window();
             }
         }
-        self.effects(event_loop);
+        if !self.launching {
+            self.effects(event_loop);
+        }
         self.redraw();
     }
     fn window_event(
@@ -441,6 +473,31 @@ impl ApplicationHandler<Event> for Desktop {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(probe) = &mut self.probe
+            && Instant::now() >= probe.deadline()
+        {
+            let stats = Stats {
+                frames: self.frames,
+                raster: self.raster_time,
+                present: self.present_time,
+            };
+            let visible = self.window.as_ref().and_then(|window| window.is_visible());
+            match probe.advance(stats, visible) {
+                Ok(Action::Wait) => {}
+                Ok(Action::Hide) => {
+                    self.app.effects.push(Effect::Hide);
+                    self.effects(event_loop);
+                }
+                Ok(Action::Restore) => self.user_event(
+                    event_loop,
+                    Event::System(passwords_keeper::native::SystemEvent::Open),
+                ),
+                Ok(Action::Exit) | Err(_) => {
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
         if self.app.timers(&self.ctx) {
             self.effects(event_loop);
             self.redraw();
@@ -454,7 +511,15 @@ impl ApplicationHandler<Event> for Desktop {
         } else {
             None
         };
-        if let Some(deadline) = [self.app.deadline(), redraw].into_iter().flatten().min() {
+        if let Some(deadline) = [
+            self.app.deadline(),
+            redraw,
+            self.probe.as_ref().map(Probe::deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);

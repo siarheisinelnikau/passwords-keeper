@@ -1,7 +1,10 @@
+pub(crate) mod appearance;
+mod preferences;
+mod session;
+use appearance::{accent, accent_text, background, draw_mark, muted, surface};
 use egui::{self, Color32, RichText, Vec2};
 use passwords_keeper::{
     credentials::CredentialsInput,
-    error::VaultError,
     i18n,
     native::SystemEvent,
     security::{Generator, Secret},
@@ -10,6 +13,7 @@ use passwords_keeper::{
     updates::{self, StagedUpdate, Update},
     vault::{Catalog, EntryDraft, search},
 };
+use session::error_key;
 use std::{
     path::PathBuf,
     sync::{
@@ -23,6 +27,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 pub enum Event {
+    Initialize,
     Repaint(Instant),
     Worker(Response),
     System(SystemEvent),
@@ -221,409 +226,27 @@ impl App {
         }
         result
     }
+    fn apply_style(&self, ctx: &egui::Context) {
+        appearance::apply_style(ctx, self.prefs.dark, self.prefs.reduced_motion);
+    }
+
     fn t(&self, key: &str) -> String {
         i18n::text(self.prefs.language, key).into()
     }
-    fn command(&mut self, command: Command) {
-        self.can_cancel = matches!(
-            command,
-            Command::Save { export: None, .. } | Command::Rekey { .. }
-        );
-        self.busy = true;
-        self.error = None;
-        self.error_detail = None;
-        if self.worker.send(command).is_err() {
-            self.busy = false;
-            self.error = Some("err_file");
-        }
-    }
-    fn flash(&mut self, key: &'static str) {
-        self.notice = Some((key, Instant::now() + Duration::from_secs(3)));
-    }
-    fn clear_secrets(&mut self, ctx: &egui::Context) {
-        self.draft = None;
-        self.generated.0.zeroize();
-        self.master.0.zeroize();
-        self.confirmation.0.zeroize();
-        self.key_editor = None;
-        self.query.zeroize();
-        self.reveal = false;
-        self.reveal_until = None;
-        for e in &mut self.catalog.entries {
-            e.title.zeroize();
-            e.username.zeroize();
-            e.url.zeroize();
-        }
-        for g in &mut self.catalog.groups {
-            g.name.zeroize();
-        }
-        self.catalog = Catalog::default();
-        ctx.memory_mut(|m| m.data = Default::default());
-    }
-    pub fn lock(&mut self, ctx: &egui::Context) {
-        if self.screen != Screen::Workspace || self.locking {
-            return;
-        }
-        self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
-        let draft = if self.draft_dirty {
-            self.draft.take()
-        } else {
-            None
-        };
-        self.locked_unsaved = self.catalog.dirty || draft.is_some();
-        self.locking = true;
-        self.screen = Screen::Unlock;
-        self.locked_snapshot = true;
-        self.settings_open = false;
-        self.prompt = None;
-        self.group_dialog = None;
-        self.generator_open = false;
-        self.command(Command::Lock(draft));
-        self.clear_secrets(ctx);
-        if let Some(clipboard) = &self.clipboard {
-            let _ = clipboard.send(passwords_keeper::service::ClipboardCommand::Clear);
-        }
-    }
-    pub fn activity(&mut self) {
-        if self.screen == Screen::Workspace {
-            self.last_activity = Instant::now();
-        }
-    }
-    pub fn deadline(&self) -> Option<Instant> {
-        let idle = if self.screen == Screen::Workspace {
-            Some(self.last_activity + Duration::from_secs(self.prefs.idle_minutes as u64 * 60))
-        } else {
-            None
-        };
-        [idle, self.reveal_until, self.notice.map(|(_, until)| until)]
-            .into_iter()
-            .flatten()
-            .min()
-    }
-    pub fn timers(&mut self, ctx: &egui::Context) -> bool {
-        self.timers_at(ctx, Instant::now())
-    }
-    fn timers_at(&mut self, ctx: &egui::Context, now: Instant) -> bool {
-        let mut changed = false;
-        if self.screen == Screen::Workspace
-            && now.duration_since(self.last_activity)
-                >= Duration::from_secs(self.prefs.idle_minutes as u64 * 60)
-        {
-            self.lock(ctx);
-            changed = true;
-        }
-        if self.reveal_until.is_some_and(|t| now >= t) {
-            self.reveal = false;
-            self.reveal_until = None;
-            changed = true;
-        }
-        if self.notice.is_some_and(|(_, t)| now >= t) {
-            self.notice = None;
-            changed = true;
-        }
-        changed
-    }
-    pub fn event(&mut self, event: Event, ctx: &egui::Context) {
-        match event {
-            Event::Worker(response) => {
-                match response {
-                    Response::Opened {
-                        catalog,
-                        path,
-                        draft,
-                    } => {
-                        if self.locking {
-                            return;
-                        }
-                        self.catalog = catalog;
-                        self.path = Some(path.clone());
-                        self.screen = Screen::Workspace;
-                        self.busy = false;
-                        self.locked_snapshot = false;
-                        self.locked_unsaved = false;
-                        self.last_activity = Instant::now();
-                        self.selected_group = None;
-                        self.draft_dirty = draft.is_some();
-                        self.draft = draft;
-                        self.prefs.remember(path);
-                        self.effects
-                            .push(Effect::SavePreferences(self.prefs.clone()));
-                        self.lock_failed = false;
-                        if self.lock_after_open {
-                            self.lock_after_open = false;
-                            self.lock(ctx);
-                        }
-                    }
-                    Response::Entry(draft) => {
-                        if !self.locking && self.screen == Screen::Workspace {
-                            self.draft = Some(draft);
-                            self.draft_dirty = false;
-                            self.reveal = false;
-                        }
-                        self.busy = self.locking;
-                    }
-                    Response::Attachments {
-                        entry,
-                        catalog,
-                        items,
-                        exported,
-                    } => {
-                        self.busy = self.locking;
-                        if !self.locking && self.screen == Screen::Workspace {
-                            self.catalog = catalog;
-                            if let Some(draft) = self.draft.as_mut()
-                                && draft.id == Some(entry)
-                            {
-                                draft.attachments = items;
-                            }
-                            if exported {
-                                self.flash("attachment_exported");
-                            }
-                        }
-                    }
-                    Response::Rekeyed { catalog, warning } => {
-                        if let Some((use_password, key_file)) = self.pending_rekey.take() {
-                            self.use_password = use_password;
-                            self.key_file = key_file;
-                        }
-                        self.key_editor = None;
-                        self.busy = self.locking;
-                        if !self.locking && self.screen == Screen::Workspace {
-                            self.catalog = catalog;
-                            if let Some(path) = warning {
-                                self.error = Some("err_recovered_conflict");
-                                self.error_detail = Some(path);
-                            } else {
-                                self.flash("key_changed");
-                            }
-                        }
-                    }
-                    Response::Catalog {
-                        catalog,
-                        selected,
-                        saved,
-                    } => {
-                        self.busy = self.locking;
-                        if !self.locking && self.screen == Screen::Workspace {
-                            self.catalog = catalog;
-                            self.draft_dirty = false;
-                            if let Some(id) = selected
-                                && let Some(d) = self.draft.as_mut()
-                            {
-                                d.id = Some(id);
-                            }
-                            if saved {
-                                self.flash("saved");
-                            }
-                            if let Some(next) = self.next.take() {
-                                self.navigate(next, ctx);
-                            }
-                        }
-                    }
-                    Response::Locked { unsaved } => {
-                        self.lock_failed = false;
-                        self.locking = false;
-                        self.busy = false;
-                        self.locked_unsaved = unsaved;
-                        self.draft_dirty = false;
-                    }
-                    Response::Closed => {
-                        self.busy = false;
-                        self.locked_snapshot = false;
-                        self.locked_unsaved = false;
-                        self.path = None;
-                        self.key_file = None;
-                        self.use_password = true;
-                        self.pending_rekey = None;
-                        self.screen = Screen::Home;
-                        self.clear_secrets(ctx);
-                    }
-                    Response::Failed { error, lock_failed } => {
-                        self.pending_rekey = None;
-                        self.error_detail = if let VaultError::ConflictRecovered(path) = &error {
-                            Some(path.clone())
-                        } else {
-                            None
-                        };
-                        self.busy = self.locking;
-                        self.next = None;
-                        if lock_failed {
-                            // Privacy screen stays closed; explicit retry can re-authenticate.
-                            self.locking = false;
-                            self.busy = false;
-                            self.locked_snapshot = true;
-                            self.lock_failed = true;
-                            self.error = Some("lock_failed");
-                        } else {
-                            self.error = Some(error_key(&error));
-                        }
-                    }
-                }
-            }
-            Event::Chosen(path, create) => {
-                self.busy = false;
-                if let Some(path) = path {
-                    self.path = Some(path);
-                    self.new_vault = create;
-                    self.screen = Screen::Unlock;
-                    self.error = None;
-                }
-            }
-            Event::ExportChosen(path) => self.export_selected(path),
-            Event::KeyFileChosen {
-                result,
-                target,
-                epoch,
-            } => {
-                if epoch != self.privacy_epoch {
-                    return;
-                }
-                self.busy = self.locking;
-                match result {
-                    Ok(Some(path)) => match target {
-                        KeyTarget::Unlock => self.key_file = Some(path),
-                        KeyTarget::Rekey => {
-                            if let Some(editor) = &mut self.key_editor {
-                                editor.key_file = Some(path);
-                            }
-                        }
-                    },
-                    Ok(None) => {}
-                    Err(error) => self.error = Some(error_key(&error)),
-                }
-            }
-            Event::AttachmentChosen {
-                path,
-                entry,
-                name,
-                epoch,
-            } => {
-                if epoch != self.privacy_epoch || self.screen != Screen::Workspace {
-                    return;
-                }
-                self.busy = self.locking;
-                if let Some(path) = path {
-                    self.command(if let Some(name) = name {
-                        Command::ExportAttachment { entry, name, path }
-                    } else {
-                        Command::AddAttachment { entry, path }
-                    });
-                }
-            }
-            Event::UpdateChecked(result, startup) => {
-                self.checking = false;
-                match result {
-                    Ok(Some(update)) => {
-                        self.update = Some(update);
-                        self.update_status = Some("update_available");
-                    }
-                    Ok(None) => {
-                        if !startup {
-                            self.update_status = Some("up_to_date");
-                        }
-                    }
-                    Err(_) => {
-                        self.update_status = Some("update_failed");
-                    }
-                }
-            }
-            Event::Progress(value) => self.progress = value,
-            Event::Downloaded(result) => {
-                self.downloading = false;
-                match result {
-                    Ok(stage) => {
-                        self.staged = Some(stage);
-                        self.update_status = Some("ready_restart");
-                    }
-                    Err(_) => self.update_status = Some("integrity_failed"),
-                }
-            }
-            Event::ClipboardError => self.error = Some("err_clipboard"),
-            Event::PreferencesSaved(false) => self.error = Some("err_file"),
-            Event::InstallFinished(true) => self.close_requested = true,
-            Event::InstallFinished(false) => {
-                self.busy = false;
-                self.update_status = Some("integrity_failed");
-            }
-            Event::System(action) => match action {
-                SystemEvent::SessionLocked | SystemEvent::Lock => {
-                    if self.screen == Screen::Unlock && self.busy && !self.locking {
-                        self.lock_after_open = true;
-                    }
-                    self.lock(ctx);
-                }
-                SystemEvent::Open => self.visible = true,
-                SystemEvent::Quit => self.ask_quit(),
-            },
-            Event::Repaint(_) | Event::PreferencesSaved(true) | Event::Paste(_, _) => {}
-        }
-    }
-    pub fn ask_quit(&mut self) {
-        if self.locking || self.busy {
-            return;
-        }
-        if self.locked_snapshot && self.locked_unsaved {
-            self.prompt = Some(Prompt::LockedQuit);
-        } else if self.catalog.dirty || self.draft_dirty {
-            self.prompt = Some(Prompt::Quit);
-        } else {
-            self.close_requested = true;
-        }
-    }
-    fn try_navigate(&mut self, next: Next, ctx: &egui::Context) {
-        if self.draft_dirty {
-            self.prompt = Some(Prompt::Draft(next));
-        } else {
-            self.navigate(next, ctx);
-        }
-    }
-    fn navigate(&mut self, next: Next, ctx: &egui::Context) {
-        self.prompt = None;
-        self.reveal = false;
-        self.reveal_until = None;
-        match next {
-            Next::Entry(id) => self.command(Command::Entry(id)),
-            Next::New => {
-                let mut draft = EntryDraft::default();
-                draft.group = self.selected_group.unwrap_or(self.catalog.groups[0].id);
-                self.draft = Some(draft);
-                self.draft_dirty = false;
-            }
-            Next::Home => {
-                if self.catalog.dirty {
-                    self.prompt = Some(Prompt::Draft(Next::Home));
-                } else {
-                    self.clear_secrets(ctx);
-                    self.command(Command::Close);
-                }
-            }
-            Next::Quit => self.close_requested = true,
-            Next::Install => {
-                if let Some(stage) = self.staged.take() {
-                    self.effects.push(Effect::Install(stage));
-                    self.busy = true;
-                }
-            }
-        }
-    }
-    fn save(&mut self, export: Option<PathBuf>) {
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.command(Command::Save {
-            draft: if self.draft_dirty {
-                self.draft.clone()
-            } else {
-                None
-            },
-            export,
-            cancel: self.cancel.clone(),
+    pub fn show_launch(&self, ctx: &egui::Context) {
+        self.apply_style(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(((ui.available_height() - 172.) / 2.).max(0.));
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(88.), egui::Sense::hover());
+                draw_mark(ui, rect);
+                ui.add_space(16.);
+                ui.heading(RichText::new("Passwords Keeper").size(34.).strong());
+                ui.label(RichText::new(self.t("starting")).color(muted(self.prefs.dark)));
+            });
         });
     }
-    pub fn export_selected(&mut self, path: Option<PathBuf>) {
-        self.busy = false;
-        if let Some(path) = path {
-            self.save(Some(path));
-        }
-    }
+
     pub fn show(&mut self, ctx: &egui::Context) {
         self.apply_style(ctx);
         let language = self.prefs.language;
@@ -637,7 +260,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.), egui::Sense::hover());
-                    draw_mark(ui, rect, self.prefs.dark);
+                    draw_mark(ui, rect);
                     ui.label(RichText::new("Passwords Keeper").size(20.).strong());
                     if self.screen == Screen::Workspace {
                         ui.add_space(18.);
@@ -676,7 +299,11 @@ impl App {
                 });
             });
         egui::TopBottomPanel::bottom("status")
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 10)))
+            .frame(
+                egui::Frame::new()
+                    .fill(surface(self.prefs.dark))
+                    .inner_margin(egui::Margin::symmetric(24, 10)),
+            )
             .show(ctx, |ui| {
                 if let Some(error) = self.error {
                     ui.horizontal_wrapped(|ui| {
@@ -703,7 +330,7 @@ impl App {
                         }
                     });
                 } else if let Some((key, _)) = self.notice {
-                    ui.colored_label(accent(self.prefs.dark), t(key));
+                    ui.colored_label(accent_text(self.prefs.dark), t(key));
                 } else if self.update.is_some() && self.staged.is_none() {
                     if ui.link(t("update_available")).clicked() {
                         self.settings_open = true;
@@ -765,62 +392,62 @@ impl App {
         }
     }
     fn home(&mut self, ctx: &egui::Context) {
+        let dark = self.prefs.dark;
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(70.);
-                ui.heading(RichText::new(self.t("tagline")).size(34.));
-                ui.add_space(12.);
-                ui.label(self.t("no_recent"));
-                ui.add_space(28.);
-                ui.horizontal_centered(|ui| {
-                    let width = 340.;
-                    ui.add_space(((ui.available_width() - width) / 2.).max(0.));
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new(self.t("create"))
-                                .fill(accent(self.prefs.dark))
-                                .min_size(Vec2::new(164., 42.)),
-                        )
-                        .clicked()
-                    {
-                        self.busy = true;
-                        self.effects.push(Effect::Choose(true));
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new(self.t("open")).min_size(Vec2::new(164., 42.)),
-                        )
-                        .clicked()
-                    {
-                        self.busy = true;
-                        self.effects.push(Effect::Choose(false));
-                    }
-                });
-                ui.add_space(42.);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(570., 300.),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.label(RichText::new(self.t("recent")).strong());
-                        ui.add_space(10.);
-                        for path in self.prefs.recent.clone() {
-                            let filename = path.file_name().unwrap_or_default().to_string_lossy();
-                            let response = ui.add_sized(
-                                [ui.available_width(), 52.],
-                                egui::Button::new(format!("{}\n{}", filename, path.display()))
-                                    .frame(false),
-                            );
-                            if response.clicked() && !self.busy {
-                                self.path = Some(path);
-                                self.new_vault = false;
-                                self.screen = Screen::Unlock;
-                                self.error = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(44.);
+                ui.vertical_centered(|ui| {
+                    let width = ui.available_width().min(560.);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, 0.),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            ui.heading(RichText::new(self.t("vaults")).size(34.).strong());
+                            if self.prefs.recent.is_empty() {
+                                ui.label(RichText::new(self.t("no_recent")).color(muted(dark)));
                             }
-                        }
-                    },
-                );
+                            ui.add_space(14.);
+                            ui.horizontal_wrapped(|ui| {
+                                for (label, create) in [("open", false), ("create", true)] {
+                                    let mut button = egui::Button::new(self.t(label))
+                                        .min_size(Vec2::new(148., 42.));
+                                    if !create {
+                                        button = button.fill(accent(dark));
+                                    }
+                                    if ui.add_enabled(!self.busy, button).clicked() {
+                                        self.busy = true;
+                                        self.effects.push(Effect::Choose(create));
+                                    }
+                                }
+                            });
+                            if self.prefs.recent.is_empty() {
+                                return;
+                            }
+                            ui.add_space(30.);
+                            ui.label(RichText::new(self.t("recent")).strong());
+                            ui.separator();
+                            for path in &self.prefs.recent {
+                                let filename =
+                                    path.file_name().unwrap_or_default().to_string_lossy();
+                                let folder = path.parent().unwrap_or(path).display();
+                                let response = ui
+                                    .add_sized(
+                                        [ui.available_width(), 48.],
+                                        egui::Button::new(format!("{filename}\n{folder}"))
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                if response.clicked() && !self.busy {
+                                    self.path = Some(path.clone());
+                                    self.new_vault = false;
+                                    self.screen = Screen::Unlock;
+                                    self.error = None;
+                                }
+                            }
+                        },
+                    );
+                });
             });
         });
     }
@@ -1049,7 +676,11 @@ impl App {
             .default_width(310.)
             .width_range(250. ..=430.)
             .resizable(true)
-            .frame(egui::Frame::new().inner_margin(20))
+            .frame(
+                egui::Frame::new()
+                    .fill(surface(self.prefs.dark))
+                    .inner_margin(20),
+            )
             .show(ctx, |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.query)
@@ -1109,7 +740,11 @@ impl App {
                     });
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(28))
+            .frame(
+                egui::Frame::new()
+                    .fill(background(self.prefs.dark))
+                    .inner_margin(28),
+            )
             .show(ctx, |ui| {
                 if self.draft.is_none() {
                     ui.vertical_centered(|ui| {
@@ -1328,178 +963,6 @@ impl App {
                 self.draft_dirty |= changed;
                 self.draft = Some(draft);
             });
-    }
-    fn settings(&mut self, ctx: &egui::Context) {
-        let before = serde_json::to_string(&self.prefs).unwrap_or_default();
-        let mut open = self.settings_open;
-        let mut dismiss = !self.licenses_open
-            && self.key_editor.is_none()
-            && self.prompt.is_none()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let language = self.prefs.language;
-        let t = |key: &str| i18n::text(language, key).to_string();
-        // Reserve the styled title bar, window margins, and a fixed close footer.
-        let height = (ctx.content_rect().height() - 240.).clamp(140., 560.);
-        let response = egui::Window::new(t("settings"))
-            .id(egui::Id::new("settings_window"))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .fixed_size(egui::vec2(560., height + 40.))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(height)
-                    .min_scrolled_height(height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.heading(t("appearance"));
-                        ui.add_space(10.);
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.prefs.dark, false, t("light"));
-                            ui.selectable_value(&mut self.prefs.dark, true, t("dark"));
-                        });
-                        egui::ComboBox::from_label(t("language"))
-                            .selected_text(self.prefs.language.name())
-                            .show_ui(ui, |ui| {
-                                for value in Language::ALL {
-                                    ui.selectable_value(
-                                        &mut self.prefs.language,
-                                        value,
-                                        value.name(),
-                                    );
-                                }
-                            });
-                        ui.checkbox(&mut self.prefs.reduced_motion, t("reduced_motion"));
-                        ui.add_space(22.);
-                        ui.heading(t("security"));
-                        ui.add_space(10.);
-                        ui.add(
-                            egui::Slider::new(&mut self.prefs.idle_minutes, 1..=60).text(t("idle")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.prefs.clipboard_seconds, 5..=120)
-                                .text(t("clipboard")),
-                        );
-                        ui.label(t("session_lock"));
-                        if self.screen == Screen::Workspace {
-                            ui.add_space(10.);
-                            if ui
-                                .add_enabled(
-                                    !self.busy && !self.draft_dirty,
-                                    egui::Button::new(t("change_key")),
-                                )
-                                .clicked()
-                            {
-                                self.key_editor = Some(KeyEditor::default());
-                            }
-                            if self.draft_dirty {
-                                ui.label(RichText::new(t("apply_before_key")).small());
-                            }
-                        }
-                        ui.add_space(22.);
-                        ui.heading(t("updates"));
-                        ui.add_space(10.);
-                        ui.label(format!("{} {}", t("installed"), passwords_keeper::VERSION));
-                        ui.checkbox(&mut self.prefs.startup_updates, t("startup"));
-                        if ui
-                            .add_enabled(
-                                !self.checking,
-                                egui::Button::new(t(if self.checking {
-                                    "checking"
-                                } else {
-                                    "check_updates"
-                                })),
-                            )
-                            .clicked()
-                        {
-                            self.checking = true;
-                            self.effects.push(Effect::CheckUpdates(false));
-                        }
-                        if let Some(status) = self.update_status {
-                            ui.label(t(status));
-                        }
-                        if let Some(update) = &self.update {
-                            ui.label(format!("v{}", update.version));
-                            if self.staged.is_none()
-                                && ui
-                                    .add_enabled(
-                                        !self.downloading,
-                                        egui::Button::new(t("install"))
-                                            .fill(accent(self.prefs.dark)),
-                                    )
-                                    .clicked()
-                            {
-                                self.downloading = true;
-                                self.effects.push(Effect::Download(update.clone()));
-                            }
-                        }
-                        if self.downloading {
-                            ui.add(
-                                egui::ProgressBar::new(self.progress as f32 / 100.)
-                                    .text(t("downloading")),
-                            );
-                        }
-                        if self.staged.is_some() && ui.button(t("restart")).clicked() {
-                            if self.draft_dirty || self.catalog.dirty {
-                                self.prompt = Some(Prompt::Draft(Next::Install));
-                            } else if self.locked_unsaved {
-                                self.prompt = Some(Prompt::LockedQuit);
-                            } else {
-                                self.navigate(Next::Install, ctx);
-                            }
-                        }
-                        ui.label(
-                            RichText::new(t("update_privacy"))
-                                .small()
-                                .color(muted(self.prefs.dark)),
-                        );
-                        ui.add_space(22.);
-                        ui.collapsing(t("compatibility"), |ui| {
-                            ui.label(t("format_limits"));
-                            ui.add_space(8.);
-                            ui.label(RichText::new(t("kdf_limits")).small());
-                        });
-                        ui.add_space(14.);
-                        ui.label(
-                            RichText::new(t("memory_note"))
-                                .small()
-                                .color(muted(self.prefs.dark)),
-                        );
-                        ui.add_space(14.);
-                        ui.label("GPLv3 · RustCrypto · keepass-rs · egui");
-                        if ui.button(t("licenses")).clicked() {
-                            self.licenses_open = true;
-                        }
-                    });
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let close = ui.button(t("close_settings"));
-                    #[cfg(test)]
-                    ctx.data_mut(|data| {
-                        data.insert_temp(egui::Id::new("test_settings_close"), close.rect)
-                    });
-                    dismiss |= close.clicked();
-                });
-            });
-        #[cfg(test)]
-        if let Some(response) = &response {
-            ctx.data_mut(|data| {
-                data.insert_temp(
-                    egui::Id::new("test_settings_window"),
-                    response.response.rect,
-                )
-            });
-        }
-        #[cfg(not(test))]
-        let _ = response;
-        if !open || dismiss {
-            self.settings_open = false;
-            ctx.request_repaint();
-        }
-        if before != serde_json::to_string(&self.prefs).unwrap_or_default() {
-            self.effects
-                .push(Effect::SavePreferences(self.prefs.clone()));
-        }
     }
     fn key_editor(&mut self, ctx: &egui::Context) {
         let Some(mut editor) = self.key_editor.take() else {
@@ -1745,58 +1208,6 @@ impl App {
             });
         });
     }
-    fn apply_style(&self, ctx: &egui::Context) {
-        let mut style = (*ctx.style()).clone();
-        let dark = self.prefs.dark;
-        style.visuals = if dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        style.visuals.panel_fill = background(dark);
-        style.visuals.window_fill = surface(dark);
-        style.visuals.extreme_bg_color = background(dark);
-        style.visuals.faint_bg_color = surface(dark);
-        style.visuals.override_text_color = Some(if dark {
-            Color32::from_rgb(231, 239, 235)
-        } else {
-            Color32::from_rgb(30, 49, 44)
-        });
-        style.visuals.selection.bg_fill = if dark {
-            Color32::from_rgb(40, 82, 70)
-        } else {
-            Color32::from_rgb(195, 228, 213)
-        };
-        style.visuals.widgets.active.bg_fill = if dark {
-            Color32::from_rgb(55, 96, 83)
-        } else {
-            Color32::from_rgb(185, 223, 207)
-        };
-        for widget in [
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-        ] {
-            widget.corner_radius = egui::CornerRadius::same(7);
-        }
-        style.visuals.window_corner_radius = egui::CornerRadius::same(12);
-        style.spacing.item_spacing = Vec2::new(8., 8.);
-        style.spacing.button_padding = Vec2::new(12., 8.);
-        style.spacing.interact_size = Vec2::new(36., 34.);
-        style.spacing.window_margin = egui::Margin::same(22);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(26.));
-        style.visuals.text_cursor.blink = false;
-        style.animation_time = if self.prefs.reduced_motion { 0. } else { 0.14 };
-        ctx.set_style(style);
-    }
 }
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> bool {
     ui.label(label);
@@ -1807,58 +1218,6 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> 
             .margin(Vec2::splat(9.)),
     )
     .changed()
-}
-fn background(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(16, 26, 30)
-    } else {
-        Color32::from_rgb(248, 249, 246)
-    }
-}
-fn surface(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(24, 38, 42)
-    } else {
-        Color32::from_rgb(235, 242, 236)
-    }
-}
-fn accent(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(49, 116, 94)
-    } else {
-        Color32::from_rgb(173, 218, 194)
-    }
-}
-fn muted(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(158, 183, 174)
-    } else {
-        Color32::from_rgb(80, 109, 96)
-    }
-}
-pub fn draw_mark(ui: &egui::Ui, rect: egui::Rect, dark: bool) {
-    let p = ui.painter();
-    let color = if dark {
-        Color32::from_rgb(131, 218, 180)
-    } else {
-        Color32::from_rgb(31, 105, 75)
-    };
-    let c = rect.center();
-    p.rect_filled(
-        egui::Rect::from_center_size(c, Vec2::new(rect.width() * 0.72, rect.height() * 0.65)),
-        6,
-        color,
-    );
-    p.circle_stroke(
-        c - Vec2::new(0., rect.height() * 0.22),
-        rect.width() * 0.22,
-        egui::Stroke::new(2.5, color),
-    );
-    p.circle_filled(c, 2.3, background(dark));
-    p.line_segment(
-        [c, c + Vec2::new(0., 6.)],
-        egui::Stroke::new(2.3, background(dark)),
-    );
 }
 fn credential_error(
     use_password: bool,
@@ -1909,25 +1268,8 @@ fn key_file_controls(
     });
     action
 }
-fn error_key(error: &VaultError) -> &'static str {
-    match error {
-        VaultError::Credentials => "err_credentials",
-        VaultError::CredentialsRequired => "err_key_required",
-        VaultError::KeyFile => "err_key_file",
-        VaultError::AttachmentExists => "err_attachment_exists",
-        VaultError::Corrupt => "err_corrupt",
-        VaultError::Unsupported => "err_unsupported",
-        VaultError::Limit => "err_limit",
-        VaultError::Conflict => "err_conflict",
-        VaultError::ConflictRecovered(_) => "err_recovered_conflict",
-        VaultError::Cancelled => "cancelled",
-        VaultError::InvalidEntry | VaultError::NotFound => "err_entry",
-        VaultError::Clipboard => "err_clipboard",
-        VaultError::Random => "err_random",
-        _ => "err_file",
-    }
-}
-
+#[cfg(test)]
+mod capture;
 #[cfg(test)]
 mod tests {
     use super::*;
