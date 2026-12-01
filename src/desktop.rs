@@ -493,6 +493,7 @@ impl ApplicationHandler<Event> for Desktop {
                     Event::System(passwords_keeper::native::SystemEvent::Open),
                 ),
                 Ok(Action::Exit) | Err(_) => {
+                    self.probe = None;
                     event_loop.exit();
                     return;
                 }
