@@ -15,6 +15,7 @@ use passwords_keeper::{
     vault::{Catalog, EntryDraft, search},
 };
 use session::error_key;
+pub(crate) use splash::REVEAL_COMPLETE as SPLASH_REVEAL;
 use std::{
     path::PathBuf,
     sync::{
@@ -29,7 +30,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub enum Event {
     Initialized(std::io::Result<passwords_keeper::native::Monitor>),
-    Activate,
+    Activate(std::time::Instant),
     Repaint(Instant),
     Worker(Response),
     System(SystemEvent),

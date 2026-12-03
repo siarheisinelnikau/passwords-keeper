@@ -9,8 +9,10 @@ use flate2::read::ZlibDecoder;
 use std::{f32::consts::TAU, io::Read, sync::LazyLock};
 
 const ART_SIZE: [usize; 2] = [768, 512];
+const STEEL_SIZE: [usize; 2] = [256, 256];
 const PALETTE_BYTES: usize = 256 * 3;
-const HANDOFF_START: f32 = 0.78;
+pub(crate) const REVEAL_COMPLETE: f32 = 0.735;
+const HANDOFF_START: f32 = 0.81;
 
 impl App {
     pub fn show_splash(&mut self, ctx: &egui::Context, kind: Splash, progress: f32) {
@@ -25,7 +27,7 @@ impl App {
         let nominal = vec2(ART_SIZE[0] as f32, ART_SIZE[1] as f32);
         let zoom = (canvas.width() / nominal.x).min(canvas.height() / nominal.y);
         let art = Rect::from_center_size(canvas.center(), nominal * zoom);
-        let texture = art_texture(ctx);
+        let texture = art_texture(ctx, IntroArt::Backdrop);
         painter.image(
             texture.id(),
             art,
@@ -35,19 +37,13 @@ impl App {
 
         let center = art.min + art.size() * vec2(0.679, 0.487);
         let radius = art.height() * 0.319;
-        mechanism(&painter, center, radius, progress, opacity);
-        let revealed = phase(progress, 0.57, 0.76);
-        let credentials_center = center + vec2(0., radius * (0.25 - 0.18 * revealed));
-        credential_cards(&painter, credentials_center, radius, revealed, opacity);
-        let handoff = phase(progress, HANDOFF_START, 1.);
-        let mark = (credentials_center + vec2(radius * 0.36, -radius * 0.11))
-            .lerp(canvas.min + vec2(38., 33.), handoff);
-        let mark_radius = radius * 0.08 * (1. - handoff) + 10. * handoff;
-        seal(
+        mechanism(
             &painter,
-            mark,
-            mark_radius,
-            opacity * phase(progress, 0.58, 0.77),
+            &art_texture(ctx, IntroArt::Steel),
+            center,
+            radius,
+            progress,
+            opacity,
         );
 
         let left = art.left() + art.width() * 0.072;
@@ -81,45 +77,61 @@ impl App {
     }
 }
 
-fn art_texture(ctx: &egui::Context) -> TextureHandle {
-    static ART: LazyLock<egui::ColorImage> = LazyLock::new(|| {
-        // The build asset is an RGB palette followed by one palette index per pixel.
-        // The bounded payload keeps image decoding off the animation's hot path.
-        let compressed = include_bytes!("../../assets/splash-vault.rgb.z");
-        let mut bytes = vec![0; PALETTE_BYTES + ART_SIZE[0] * ART_SIZE[1]];
-        ZlibDecoder::new(compressed.as_slice())
-            .read_exact(&mut bytes)
-            .expect("decode the embedded vault backdrop");
-        let (palette, indices) = bytes.split_at(PALETTE_BYTES);
-        let colors = indices
-            .iter()
-            .map(|&index| {
-                let i = usize::from(index) * 3;
-                Color32::from_rgb(palette[i], palette[i + 1], palette[i + 2])
-            })
-            .collect();
-        egui::ColorImage::new(ART_SIZE, colors)
+enum IntroArt {
+    Backdrop,
+    Steel,
+}
+
+fn decode_art(size: [usize; 2], compressed: &[u8]) -> egui::ColorImage {
+    // Each asset contains an RGB palette and one palette index per pixel.
+    let mut bytes = vec![0; PALETTE_BYTES + size[0] * size[1]];
+    ZlibDecoder::new(compressed)
+        .read_exact(&mut bytes)
+        .expect("decode embedded intro art");
+    let (palette, indices) = bytes.split_at(PALETTE_BYTES);
+    let colors = indices
+        .iter()
+        .map(|&index| {
+            let i = usize::from(index) * 3;
+            Color32::from_rgb(palette[i], palette[i + 1], palette[i + 2])
+        })
+        .collect();
+    egui::ColorImage::new(size, colors)
+}
+
+fn art_texture(ctx: &egui::Context, art: IntroArt) -> TextureHandle {
+    static BACKDROP: LazyLock<egui::ColorImage> =
+        LazyLock::new(|| decode_art(ART_SIZE, include_bytes!("../../assets/splash-vault.rgb.z")));
+    static STEEL: LazyLock<egui::ColorImage> = LazyLock::new(|| {
+        decode_art(
+            STEEL_SIZE,
+            include_bytes!("../../assets/splash-door-steel.rgb.z"),
+        )
     });
-    let id = Id::new("vault_intro_backdrop");
+    let (name, image) = match art {
+        IntroArt::Backdrop => ("vault_intro_backdrop", &BACKDROP),
+        IntroArt::Steel => ("vault_intro_steel", &STEEL),
+    };
+    let id = Id::new(name);
     let cached = ctx.data(|data| data.get_temp::<TextureHandle>(id));
     cached.unwrap_or_else(|| {
-        let texture = ctx.load_texture("vault intro backdrop", ART.clone(), TextureOptions::LINEAR);
+        let texture = ctx.load_texture(name, (**image).clone(), TextureOptions::LINEAR);
         ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
         texture
     })
 }
 
-fn mechanism(p: &Painter, center: Pos2, r: f32, t: f32, opacity: f32) {
-    let release = phase(t, 0.25, 0.55);
-    let opening = phase(t, 0.36, 0.78);
+fn mechanism(p: &Painter, steel: &TextureHandle, center: Pos2, r: f32, t: f32, opacity: f32) {
+    let release = phase(t, 0.28, 0.47);
+    let opening = phase(t, 0.37, 0.745);
     let mut well = egui::Mesh::default();
     well.colored_vertex(
         center,
         ink(
             [
-                16 + (43. * opening) as u8,
-                24 + (30. * opening) as u8,
-                34 + (17. * opening) as u8,
+                17 + (51. * opening) as u8,
+                25 + (37. * opening) as u8,
+                35 + (25. * opening) as u8,
             ],
             opacity,
         ),
@@ -132,32 +144,36 @@ fn mechanism(p: &Painter, center: Pos2, r: f32, t: f32, opacity: f32) {
         }
     }
     p.add(Shape::mesh(well));
-    let aperture = opening * r * 0.96;
+    let reveal = phase(t, 0.495, REVEAL_COMPLETE);
+    let credentials_center = center + vec2(0., r * (0.51 - 0.46 * reveal));
+    credential_cards(p, credentials_center, r, reveal, opacity);
+
+    let aperture = (0.012 + opening * 0.945) * r;
     for side in [-1., 1.] {
-        leaf(p, center, r, aperture, side, opacity);
+        leaf(p, steel, center, r, aperture, side, opacity);
     }
-    let dial_alpha = opacity * (1. - phase(t, 0.38, 0.61));
+    let dial_alpha = opacity * (1. - phase(t, 0.46, 0.64));
     if dial_alpha > 0. {
         dial(
             p,
-            center,
-            r * (0.32 - opening * 0.14),
-            phase(t, 0.02, 0.37),
+            center - vec2(r * 0.8 * opening, 0.),
+            r * (0.37 - opening * 0.10),
+            phase(t, 0.015, 0.30) - 0.19 * phase(t, 0.30, 0.39),
             dial_alpha,
         );
     }
     for index in 0..6 {
         let angle = index as f32 * TAU / 6. - TAU / 4.;
         let direction = Vec2::angled(angle);
-        let anchor = center + direction * r * (0.70 + 0.21 * release);
-        let hot = phase(t, 0.15 + index as f32 * 0.035, 0.29 + index as f32 * 0.035);
+        let anchor = center + direction * r * (0.68 + 0.28 * release);
+        let hot = phase(t, 0.12 + index as f32 * 0.035, 0.26 + index as f32 * 0.035);
         p.line_segment(
             [
                 anchor - direction * r * 0.058,
                 anchor + direction * r * 0.036,
             ],
             Stroke::new(
-                r * 0.024,
+                r * 0.030,
                 ink(
                     [
                         77 + (99. * hot) as u8,
@@ -171,7 +187,15 @@ fn mechanism(p: &Painter, center: Pos2, r: f32, t: f32, opacity: f32) {
     }
 }
 
-fn leaf(p: &Painter, center: Pos2, radius: f32, gap: f32, side: f32, opacity: f32) {
+fn leaf(
+    p: &Painter,
+    steel: &TextureHandle,
+    center: Pos2,
+    radius: f32,
+    gap: f32,
+    side: f32,
+    opacity: f32,
+) {
     let limit = (gap / radius).clamp(0., 1.).acos();
     let points: Vec<_> = (0..=48)
         .map(|i| {
@@ -179,11 +203,19 @@ fn leaf(p: &Painter, center: Pos2, radius: f32, gap: f32, side: f32, opacity: f3
             center + vec2(side * a.cos(), a.sin()) * radius
         })
         .collect();
-    let mut mesh = egui::Mesh::default();
+    let mut mesh = egui::Mesh::with_texture(steel.id());
     for &point in &points {
-        let shade = (0.58 - (point.y - center.y) / (radius * 3.) - side * 0.06).clamp(0., 1.);
-        let lift = (shade * 38.) as u8;
-        mesh.colored_vertex(point, ink([23 + lift, 31 + lift, 40 + lift], opacity));
+        let plate = (point - center - vec2(side * gap, 0.)) / (2. * radius);
+        let shade = if side < 0. {
+            [246, 249, 253]
+        } else {
+            [206, 221, 239]
+        };
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: point,
+            uv: pos2(0.5 + plate.x, 0.5 + plate.y),
+            color: ink(shade, opacity),
+        });
     }
     for i in 1..points.len() as u32 - 1 {
         mesh.add_triangle(0, i, i + 1);
@@ -191,10 +223,13 @@ fn leaf(p: &Painter, center: Pos2, radius: f32, gap: f32, side: f32, opacity: f3
     p.add(Shape::mesh(mesh));
     let a = points[0];
     let b = points[points.len() - 1];
-    p.line_segment([a, b], Stroke::new(2., ink([104, 119, 133], opacity * 0.8)));
     p.line_segment(
-        [a + vec2(side * 4., 7.), b - vec2(-side * 4., 7.)],
-        Stroke::new(1.2, ink([29, 38, 50], opacity)),
+        [a, b],
+        Stroke::new(radius * 0.017, ink([111, 130, 149], opacity)),
+    );
+    p.line_segment(
+        [a + vec2(side * 7., 8.), b + vec2(side * 7., -8.)],
+        Stroke::new(radius * 0.024, ink([20, 28, 40], opacity * 0.8)),
     );
 }
 
@@ -216,11 +251,16 @@ fn dial(p: &Painter, c: Pos2, r: f32, rotation: f32, opacity: f32) {
             Stroke::new(if long { 2. } else { 1. }, ink([170, 184, 197], opacity)),
         );
     }
-    p.circle_filled(c, r * 0.28, ink([58, 71, 84], opacity));
-    p.circle_filled(
-        c + Vec2::angled(turn) * r * 0.48,
-        r * 0.045,
-        ink([224, 184, 129], opacity),
+    p.circle_filled(c, r * 0.53, ink([54, 68, 82], opacity));
+    p.circle_stroke(c, r * 0.53, Stroke::new(1.5, ink([104, 124, 142], opacity)));
+    let grip = Vec2::angled(turn);
+    p.line_segment(
+        [c - grip * r * 0.39, c + grip * r * 0.39],
+        Stroke::new(r * 0.14, ink([27, 38, 51], opacity)),
+    );
+    p.line_segment(
+        [c - grip * r * 0.18, c + grip * r * 0.39],
+        Stroke::new(r * 0.066, ink([201, 161, 112], opacity)),
     );
     p.line_segment(
         [c - vec2(0., r * 0.58), c - vec2(0., r * 0.88)],
@@ -229,18 +269,18 @@ fn dial(p: &Painter, c: Pos2, r: f32, rotation: f32, opacity: f32) {
 }
 
 fn credential_cards(p: &Painter, c: Pos2, r: f32, reveal: f32, opacity: f32) {
-    let alpha = reveal * opacity;
+    let alpha = (reveal / 0.48).min(1.) * opacity;
     if alpha <= 0. {
         return;
     }
-    let size = vec2(1.08, 0.47) * r;
+    let size = vec2(1.22, 0.49) * r * (0.72 + 0.28 * reveal);
     let corner = CornerRadius::same((r * 0.045) as u8);
     for (lift, width, color) in [
-        (0.28, 0.76, [34, 41, 52]),
-        (0.15, 0.88, [43, 53, 65]),
-        (0., 1., [54, 65, 77]),
+        (0.32, 0.76, [38, 50, 64]),
+        (0.19, 0.88, [50, 65, 82]),
+        (0., 1., [60, 75, 92]),
     ] {
-        let position = c - vec2(0., lift * r * reveal);
+        let position = c - vec2(0., lift * r * reveal) + vec2(lift * r * 0.34 * reveal, 0.);
         let card = Rect::from_center_size(position, vec2(size.x * width, size.y));
         p.rect_filled(card, corner, ink(color, alpha));
         p.rect_stroke(
@@ -250,30 +290,32 @@ fn credential_cards(p: &Painter, c: Pos2, r: f32, reveal: f32, opacity: f32) {
             egui::StrokeKind::Inside,
         );
     }
-    let identity = c - vec2(r * 0.33, 0.);
-    p.circle_filled(identity, r * 0.113, ink([33, 45, 59], alpha));
+    let detail = phase(reveal, 0.45, 0.85) * alpha;
+    let identity = c - vec2(r * 0.40, 0.);
+    p.circle_filled(identity, r * 0.113, ink([33, 45, 59], detail));
     p.circle_filled(
         identity - vec2(0., r * 0.035),
         r * 0.035,
-        ink([177, 191, 204], alpha),
+        ink([177, 191, 204], detail),
     );
     p.rect_filled(
         Rect::from_center_size(identity + vec2(0., r * 0.049), vec2(0.10, 0.046) * r),
         5,
-        ink([177, 191, 204], alpha),
+        ink([177, 191, 204], detail),
     );
     let fields = c + vec2(-0.15, -0.052) * r;
     p.line_segment(
         [fields, fields + vec2(r * 0.35, 0.)],
-        Stroke::new(r * 0.020, ink([190, 201, 213], alpha)),
+        Stroke::new(r * 0.020, ink([190, 201, 213], detail)),
     );
     for i in 0..6 {
         p.circle_filled(
             fields + vec2(0.052 * i as f32, 0.112) * r,
             r * 0.014,
-            ink([225, 190, 143], alpha),
+            ink([225, 190, 143], detail),
         );
     }
+    seal(p, c + vec2(0.405, -0.035) * r, r * 0.08, detail);
 }
 
 fn seal(p: &Painter, c: Pos2, r: f32, opacity: f32) {

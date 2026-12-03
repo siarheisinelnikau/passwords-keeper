@@ -8,7 +8,7 @@ use crate::{
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use lifecycle_probe::{Action, Probe, Stats};
 use passwords_keeper::{
-    native::{Monitor, WindowsClipboard},
+    native::{Monitor, SystemEvent, TrayOpen, WindowsClipboard, client_animations_enabled},
     service,
     settings::Settings,
     updates,
@@ -27,11 +27,61 @@ use winit::{
 };
 
 // Brief, frame-paced motion gives the software renderer time to return to the event loop.
-const SPLASH_DURATION: Duration = Duration::from_millis(1240);
+const SPLASH_DURATION: Duration = Duration::from_millis(1880);
 const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpeningSource {
+    ColdLaunch,
+    Executable,
+    TrayIcon,
+    TrayMenu,
+}
+
+impl OpeningSource {
+    fn kind(self) -> Splash {
+        match self {
+            Self::ColdLaunch | Self::Executable => Splash::Launch,
+            Self::TrayIcon | Self::TrayMenu => Splash::Tray,
+        }
+    }
+
+    fn splash_enabled(self, prefs: &Settings, system_animation: bool) -> bool {
+        let enabled = match self.kind() {
+            Splash::Launch => prefs.show_splash_on_launch,
+            Splash::Tray => prefs.show_splash_from_tray,
+        };
+        enabled && !prefs.reduced_motion && system_animation
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Opening {
+    source: OpeningSource,
+    requested_at: Instant,
+}
+
+impl Opening {
+    fn new(source: OpeningSource, requested_at: Instant) -> Self {
+        Self {
+            source,
+            requested_at,
+        }
+    }
+
+    fn from_event(event: &Event) -> Option<Self> {
+        let (source, at) = match *event {
+            Event::Activate(at) => (OpeningSource::Executable, at),
+            Event::System(SystemEvent::Open(TrayOpen::Icon, at)) => (OpeningSource::TrayIcon, at),
+            Event::System(SystemEvent::Open(TrayOpen::Menu, at)) => (OpeningSource::TrayMenu, at),
+            _ => return None,
+        };
+        Some(Self::new(source, at))
+    }
+}
+
 struct Intro {
-    kind: Splash,
+    source: OpeningSource,
     first_presented: Option<Instant>,
     redraw_at: Option<Instant>,
     revealed: bool,
@@ -62,9 +112,9 @@ impl WindowChanges {
 }
 
 impl Intro {
-    fn new(kind: Splash) -> Self {
+    fn new(source: OpeningSource) -> Self {
         Self {
-            kind,
+            source,
             first_presented: None,
             redraw_at: None,
             revealed: false,
@@ -77,8 +127,9 @@ impl Intro {
         })
     }
 
-    fn handoff(self, reason: &'static str) -> Option<(Splash, Instant, &'static str)> {
-        self.first_presented.map(|first| (self.kind, first, reason))
+    fn handoff(self, reason: &'static str) -> Option<(OpeningSource, Instant, &'static str)> {
+        self.first_presented
+            .map(|first| (self.source, first, reason))
     }
 }
 
@@ -86,21 +137,20 @@ pub fn run(
     primary: &Primary,
     settings: &Path,
     start_in_tray: bool,
+    launched_at: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let probe = Probe::from_args()?;
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let activation_proxy = proxy.clone();
     let _activation = primary.listen(move || {
-        let _ = activation_proxy.send_event(Event::Activate);
+        let _ = activation_proxy.send_event(Event::Activate(Instant::now()));
     })?;
     let response_proxy = proxy.clone();
     let worker = service::spawn(move |response| {
         let _ = response_proxy.send_event(Event::Worker(response));
     });
     let prefs = Settings::load(settings);
-    let splash = (!start_in_tray && prefs.show_splash_on_launch && !prefs.reduced_motion)
-        .then(|| Intro::new(Splash::Launch));
     let mut app = App::new(worker.sender.clone(), prefs);
     app.visible = !start_in_tray;
     let context = egui::Context::default();
@@ -126,8 +176,9 @@ pub fn run(
         worker: Some(worker),
         clipboard_worker: None,
         preferences,
-        splash,
+        splash: None,
         splash_handoff: None,
+        opening: None,
         probe,
         repaint: None,
         occluded: false,
@@ -142,6 +193,9 @@ pub fn run(
         modifiers: Default::default(),
         pending_paste: None,
     };
+    if !start_in_tray {
+        host.begin_opening(Opening::new(OpeningSource::ColdLaunch, launched_at), true);
+    }
     event_loop.run_app(&mut host)?;
     Ok(())
 }
@@ -163,7 +217,8 @@ struct Desktop {
     clipboard_worker: Option<service::ClipboardWorker>,
     preferences: crate::preferences_worker::PreferencesWorker,
     splash: Option<Intro>,
-    splash_handoff: Option<(Splash, Instant, &'static str)>,
+    splash_handoff: Option<(OpeningSource, Instant, &'static str)>,
+    opening: Option<Opening>,
     probe: Option<Probe>,
     frames: u64,
     launch_splashes: u64,
@@ -177,6 +232,24 @@ struct Desktop {
     pending_paste: Option<(u64, passwords_keeper::security::Secret)>,
 }
 impl Desktop {
+    fn begin_opening(&mut self, opening: Opening, needs_show: bool) {
+        let system_animation = needs_show.then(client_animations_enabled).flatten();
+        let animate = needs_show
+            && opening
+                .source
+                .splash_enabled(&self.app.prefs, system_animation.unwrap_or(true));
+        if let Some(probe) = &mut self.probe {
+            probe.open_requested(opening, needs_show, system_animation, animate);
+            if needs_show {
+                self.opening = Some(opening);
+            }
+        }
+        if needs_show {
+            self.splash = animate.then(|| Intro::new(opening.source));
+            self.splash_handoff = None;
+        }
+    }
+
     fn start_monitor(&self) -> std::io::Result<()> {
         let proxy = self.proxy.clone();
         let system_proxy = proxy.clone();
@@ -319,6 +392,7 @@ impl Desktop {
                     self.app.visible = false;
                     self.splash = None;
                     self.splash_handoff = None;
+                    self.opening = None;
                     self.repaint = None;
                     self.window_changes.cursor = None;
                     if let Some(window) = &self.window {
@@ -368,7 +442,7 @@ impl Desktop {
         let splash = self
             .splash
             .as_ref()
-            .map(|intro| (intro.kind, intro.progress(now)));
+            .map(|intro| (intro.source, intro.progress(now)));
         let splash = match splash {
             Some((_, progress)) if progress >= 1. => {
                 self.splash_handoff = self
@@ -385,8 +459,8 @@ impl Desktop {
             input.events.clear();
         }
         let mut output = self.ctx.run(input, |ctx| {
-            if let Some((kind, progress)) = splash {
-                self.app.show_splash(ctx, kind, progress);
+            if let Some((source, progress)) = splash {
+                self.app.show_splash(ctx, source.kind(), progress);
             } else {
                 self.app.show(ctx);
             }
@@ -424,50 +498,56 @@ impl Desktop {
             &output.textures_delta,
             output.pixels_per_point,
         );
-        let capture = if self.probe.as_ref().is_some_and(Probe::is_capturing)
-            && (matches!(splash, Some((Splash::Launch, _)))
-                || matches!(self.splash_handoff, Some((Splash::Launch, _, _))))
-        {
-            Some(bytemuck::cast_slice(pixels).to_vec())
-        } else {
-            None
-        };
+        let capture = splash
+            .map(|(source, _)| source)
+            .or(self.splash_handoff.map(|(source, _, _)| source))
+            .filter(|&source| {
+                self.probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.is_capturing(source))
+            })
+            .map(|_| bytemuck::cast_slice(pixels).to_vec());
         self.raster_time += start.elapsed();
         let present = Instant::now();
         buffer.present()?;
         self.present_time += present.elapsed();
         self.frames += 1;
         let presented_at = Instant::now();
+        if let Some(opening) = self.opening.take()
+            && let Some(probe) = &mut self.probe
+        {
+            probe.first_present(opening, presented_at, splash.is_some());
+        }
         if let Some(pixels) = capture
             && let Some(probe) = &mut self.probe
         {
             probe.capture(presented_at, size, pixels, splash.is_none())?;
         }
-        if let Some((kind, progress)) = splash
+        if let Some((source, progress)) = splash
             && let Some(intro) = &mut self.splash
         {
             let first = *intro.first_presented.get_or_insert_with(|| {
-                match kind {
+                match source.kind() {
                     Splash::Launch => self.launch_splashes += 1,
                     Splash::Tray => self.tray_splashes += 1,
                 }
                 if let Some(probe) = &mut self.probe {
-                    probe.splash(kind, "first", Duration::ZERO);
+                    probe.splash(source, "first", Duration::ZERO);
                 }
                 presented_at
             });
-            if progress >= 0.62 && !intro.revealed {
+            if progress >= crate::ui::SPLASH_REVEAL && !intro.revealed {
                 intro.revealed = true;
                 if let Some(probe) = &mut self.probe {
-                    probe.splash(kind, "reveal", presented_at.duration_since(first));
+                    probe.splash(source, "reveal", presented_at.duration_since(first));
                 }
             }
             intro.redraw_at =
                 Some((presented_at + SPLASH_FRAME_INTERVAL).min(first + SPLASH_DURATION));
-        } else if let Some((kind, start, reason)) = self.splash_handoff.take()
+        } else if let Some((source, start, reason)) = self.splash_handoff.take()
             && let Some(probe) = &mut self.probe
         {
-            probe.splash(kind, reason, presented_at.duration_since(start));
+            probe.splash(source, reason, presented_at.duration_since(start));
         }
         if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT)
             && root.repaint_delay < Duration::from_secs(3600)
@@ -484,10 +564,12 @@ impl ApplicationHandler<Event> for Desktop {
             return;
         }
         let icon = winit::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok();
+        let compact = self.probe.as_ref().is_some_and(Probe::compact);
+        let size = if compact { (980., 640.) } else { (1160., 780.) };
         let attributes = Window::default_attributes()
             .with_title("Passwords Keeper")
             .with_visible(self.app.visible)
-            .with_inner_size(winit::dpi::LogicalSize::new(1160., 780.))
+            .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1))
             .with_min_inner_size(winit::dpi::LogicalSize::new(980., 640.))
             .with_window_icon(icon);
         let setup = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -549,28 +631,24 @@ impl ApplicationHandler<Event> for Desktop {
             }
             return;
         }
-        let from_tray = matches!(
-            &event,
-            Event::System(passwords_keeper::native::SystemEvent::Open)
-        );
-        let show = from_tray || matches!(&event, Event::Activate);
-        if from_tray
-            && self.app.prefs.show_splash_from_tray
-            && !self.app.prefs.reduced_motion
-            && (!self.app.visible
+        let opening = Opening::from_event(&event);
+        let mut needs_show = false;
+        if let Some(opening) = opening {
+            needs_show = !self.app.visible
                 || self
                     .window
                     .as_ref()
-                    .is_some_and(|window| window.is_minimized() == Some(true)))
-        {
-            self.splash = Some(Intro::new(Splash::Tray));
+                    .is_some_and(|window| window.is_minimized() == Some(true));
+            self.begin_opening(opening, needs_show);
         }
         self.app.event(event, &self.ctx);
-        if show {
+        if opening.is_some() {
             self.occluded = false;
             if let Some(window) = &self.window {
-                window.set_visible(true);
-                window.set_minimized(false);
+                if needs_show {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                }
                 window.focus_window();
             }
         }
@@ -583,10 +661,18 @@ impl ApplicationHandler<Event> for Desktop {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        if self.splash.is_some() && dismisses_splash(&event) {
-            self.dismiss_splash("skip");
-            self.redraw();
-            return;
+        if self.splash.is_some() {
+            if dismisses_splash(&event) {
+                self.dismiss_splash("skip");
+                self.redraw();
+                return;
+            }
+            if matches!(
+                event,
+                WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. }
+            ) {
+                return;
+            }
         }
         if !self.window_changes.changed(&event) {
             return;
@@ -615,8 +701,14 @@ impl ApplicationHandler<Event> for Desktop {
                 self.occluded = *value;
                 if *value {
                     self.repaint = None;
-                    self.splash = None;
-                    self.splash_handoff = None;
+                    if self
+                        .splash
+                        .as_ref()
+                        .is_some_and(|intro| intro.first_presented.is_some())
+                    {
+                        self.splash = None;
+                        self.splash_handoff = None;
+                    }
                 } else {
                     self.redraw();
                 }
@@ -663,20 +755,45 @@ impl ApplicationHandler<Event> for Desktop {
                 present: self.present_time,
             };
             let visible = self.window.as_ref().and_then(|window| window.is_visible());
-            match probe.advance(stats, visible, &self.ctx.repaint_causes()) {
+            let minimized = self
+                .window
+                .as_ref()
+                .and_then(|window| window.is_minimized());
+            match probe.advance(stats, visible, minimized, &self.ctx.repaint_causes()) {
                 Ok(Action::Wait) => {}
                 Ok(Action::SkipSplash) => {
-                    self.dismiss_splash("skip");
-                    self.redraw();
+                    if let Some(id) = self.window.as_ref().map(|window| window.id()) {
+                        self.window_event(
+                            event_loop,
+                            id,
+                            WindowEvent::MouseInput {
+                                device_id: winit::event::DeviceId::dummy(),
+                                state: winit::event::ElementState::Pressed,
+                                button: winit::event::MouseButton::Left,
+                            },
+                        );
+                    }
                 }
                 Ok(Action::Hide) => {
-                    self.app.effects.push(Effect::Hide);
-                    self.effects(event_loop);
+                    if probe.minimize()
+                        && let Some(window) = &self.window
+                    {
+                        self.repaint = None;
+                        window.set_minimized(true);
+                    } else {
+                        self.app.effects.push(Effect::Hide);
+                        self.effects(event_loop);
+                    }
                 }
-                Ok(Action::Restore) => self.user_event(
-                    event_loop,
-                    Event::System(passwords_keeper::native::SystemEvent::Open),
-                ),
+                Ok(Action::Restore(source)) => {
+                    if let Some(monitor) = &self.monitor {
+                        if let Err(error) = monitor.diagnose_open(source) {
+                            probe.failure(&error);
+                        }
+                    } else {
+                        probe.failure("Tray monitor is unavailable");
+                    }
+                }
                 Ok(Action::Exit) | Err(_) => {
                     self.probe = None;
                     event_loop.exit();
@@ -748,6 +865,29 @@ mod tests {
     use super::*;
     use winit::dpi::PhysicalSize;
 
+    #[test]
+    fn opening_sources_use_independent_preferences_and_respect_reduced_motion() {
+        for launch in [false, true] {
+            for tray in [false, true] {
+                for (source, enabled) in [
+                    (OpeningSource::ColdLaunch, launch),
+                    (OpeningSource::Executable, launch),
+                    (OpeningSource::TrayIcon, tray),
+                    (OpeningSource::TrayMenu, tray),
+                ] {
+                    let mut prefs = Settings {
+                        show_splash_on_launch: launch,
+                        show_splash_from_tray: tray,
+                        ..Settings::default()
+                    };
+                    assert_eq!(source.splash_enabled(&prefs, true), enabled);
+                    assert!(!source.splash_enabled(&prefs, false));
+                    prefs.reduced_motion = true;
+                    assert!(!source.splash_enabled(&prefs, true));
+                }
+            }
+        }
+    }
     #[test]
     fn unchanged_resize_messages_do_not_request_repaint() {
         let mut changes = WindowChanges::default();

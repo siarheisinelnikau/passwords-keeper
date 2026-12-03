@@ -8,13 +8,13 @@ Download the latest published Windows executable and its matching SHA-256 file f
 
 Use **Settings → Updates** to see your version, control startup checks, or check for and install an update. **Hide to tray** locks the open vault and hides the window. Open the app again or select it in the tray to return to the same window.
 
-Use the two splash screen checkboxes in **Settings → Appearance** to control visible launches and reopening from the tray independently. A visible launch shows the splash by default. Launch the executable with `--tray` to start quietly in the notification area.
+Use **Show splash screen on launch** in **Settings → Appearance** for an ordinary launch, including opening the executable or a shortcut while Passwords Keeper is hidden. **Show splash screen when opening from tray** applies to clicking the tray icon or choosing **Open** from its menu. An ordinary launch shows the splash by default. Launch the executable with `--tray` to start quietly in the notification area.
 
-Click, tap, or press a key to skip the vault animation. **Reduce motion** opens the app immediately.
+Click, tap, or press a key to skip the vault animation. Passwords Keeper opens immediately when **Reduce motion** is on or Windows animation effects are off.
 
 ## Screenshots
 
-![Startup animation with the steel vault doors open around masked password cards](docs/screenshots/launch.png)
+![Startup animation with the steel vault doors open around masked password cards](docs/screenshots/launch.jpg)
 
 ![Home screen with Open vault and Create vault actions](docs/screenshots/home.png)
 

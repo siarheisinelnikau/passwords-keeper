@@ -9,12 +9,19 @@ use crate::{
 use std::{
     sync::{Arc, RwLock, mpsc},
     thread,
+    time::Instant,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub enum TrayOpen {
+    Icon,
+    Menu,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum SystemEvent {
     SessionLocked,
-    Open,
+    Open(TrayOpen, Instant),
     Lock,
     Quit,
 }
@@ -31,6 +38,19 @@ mod win {
         UI::{Shell::*, WindowsAndMessaging::*},
     };
     const TRAY_MESSAGE: u32 = WM_APP + 12;
+    const MENU_OPEN: usize = 1;
+    const MENU_LOCK: usize = 2;
+    const MENU_QUIT: usize = 3;
+
+    pub fn client_animations_enabled() -> Option<bool> {
+        let mut enabled: windows_sys::core::BOOL = 1;
+        // SPI_GETCLIENTAREAANIMATION writes one BOOL to this live output pointer.
+        let read = unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+        };
+        (read != 0).then_some(enabled != 0)
+    }
+
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
@@ -52,7 +72,7 @@ mod win {
             }
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
             if !state.is_null() {
-                let state = &mut *state;
+                let state = &*state;
                 match msg {
                     WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_LOCK as usize => {
                         (state.send)(SystemEvent::SessionLocked);
@@ -60,13 +80,17 @@ mod win {
                     }
                     TRAY_MESSAGE => {
                         let event = lparam as u32 & 0xffff;
-                        if event == WM_LBUTTONUP || event == NIN_SELECT {
-                            (state.send)(SystemEvent::Open);
+                        if matches!(event, WM_LBUTTONUP | NIN_SELECT) {
+                            (state.send)(SystemEvent::Open(TrayOpen::Icon, Instant::now()));
                         } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                             let menu = CreatePopupMenu();
                             let language =
                                 *state.language.read().unwrap_or_else(|e| e.into_inner());
-                            for (id, label) in [(1, "open_app"), (2, "lock"), (3, "quit")] {
+                            for (id, label) in [
+                                (MENU_OPEN, "open_app"),
+                                (MENU_LOCK, "lock"),
+                                (MENU_QUIT, "quit"),
+                            ] {
                                 AppendMenuW(
                                     menu,
                                     MF_STRING,
@@ -88,16 +112,22 @@ mod win {
                             ) as usize;
                             DestroyMenu(menu);
                             PostMessageW(hwnd, WM_NULL, 0, 0);
-                            if let Some(action) = match choice {
-                                1 => Some(SystemEvent::Open),
-                                2 => Some(SystemEvent::Lock),
-                                3 => Some(SystemEvent::Quit),
-                                _ => None,
-                            } {
-                                (state.send)(action);
+                            if choice != 0 {
+                                PostMessageW(hwnd, WM_COMMAND, choice, 0);
                             }
                         }
                         return 0;
+                    }
+                    WM_COMMAND if lparam == 0 => {
+                        if let Some(action) = match wparam {
+                            MENU_OPEN => Some(SystemEvent::Open(TrayOpen::Menu, Instant::now())),
+                            MENU_LOCK => Some(SystemEvent::Lock),
+                            MENU_QUIT => Some(SystemEvent::Quit),
+                            _ => None,
+                        } {
+                            (state.send)(action);
+                            return 0;
+                        }
                     }
                     WM_CLOSE => {
                         DestroyWindow(hwnd);
@@ -216,6 +246,19 @@ mod win {
             if let Ok(mut language) = self.language.write() {
                 *language = value;
             }
+        }
+
+        /// Delivers a diagnostic input to this process's tray window procedure.
+        pub fn diagnose_open(&self, source: TrayOpen) -> std::io::Result<()> {
+            let (message, wparam, lparam) = match source {
+                TrayOpen::Icon => (TRAY_MESSAGE, 1, WM_LBUTTONUP as isize),
+                TrayOpen::Menu => (WM_COMMAND, MENU_OPEN, 0),
+            };
+            // Monitor owns this HWND, and these messages carry integer values only.
+            if unsafe { PostMessageW(self.hwnd as HWND, message, wparam, lparam) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
     impl Drop for Monitor {

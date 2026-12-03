@@ -1,7 +1,7 @@
 //! Measures real frame production across one bounded desktop lifecycle.
 
-use super::intro_capture::Capture;
-use crate::ui::Splash;
+use super::{Opening, OpeningSource, intro_capture::Capture};
+use passwords_keeper::native::TrayOpen;
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -16,6 +16,11 @@ pub struct Probe {
     since: Instant,
     prior: Stats,
     capture: Option<Capture>,
+    capture_source: OpeningSource,
+    restore: Option<TrayOpen>,
+    fast_cycle: bool,
+    minimize: bool,
+    compact: bool,
     native_events: BTreeMap<&'static str, u64>,
 }
 
@@ -36,13 +41,14 @@ enum Phase {
     Visible,
     Hidden,
     Restored,
+    Repeated,
 }
 
 pub enum Action {
     Wait,
     SkipSplash,
     Hide,
-    Restore,
+    Restore(TrayOpen),
     Exit,
 }
 
@@ -65,6 +71,30 @@ impl Probe {
         )?;
         let since = Instant::now();
         let skip = args.iter().any(|arg| arg == "--diagnostics-skip-splash");
+        let flag = |name| args.iter().any(|arg| arg == name);
+        let restore = match args
+            .iter()
+            .position(|arg| arg == "--diagnostics-restore")
+            .map(|index| args.get(index + 1).and_then(|value| value.to_str()))
+        {
+            None | Some(Some("icon")) => Some(TrayOpen::Icon),
+            Some(Some("menu")) => Some(TrayOpen::Menu),
+            Some(Some("ipc")) => None,
+            _ => {
+                return Err(io::Error::other(
+                    "Expected icon, menu or ipc for diagnostics restore",
+                ));
+            }
+        };
+        let capture_source = if flag("--diagnostics-capture-restore") {
+            match restore {
+                Some(TrayOpen::Icon) => OpeningSource::TrayIcon,
+                Some(TrayOpen::Menu) => OpeningSource::TrayMenu,
+                None => OpeningSource::Executable,
+            }
+        } else {
+            OpeningSource::ColdLaunch
+        };
         let capture = args
             .iter()
             .position(|arg| arg == "--diagnostics-splash-frames")
@@ -77,11 +107,16 @@ impl Probe {
             .transpose()?;
         Ok(Some(Self {
             log,
-            deadline: since + Duration::from_millis(if skip { 340 } else { 2000 }),
+            deadline: since + Duration::from_millis(if skip { 340 } else { 2800 }),
             phase: if skip { Phase::Skip } else { Phase::Startup },
             since,
             prior: Stats::default(),
             capture,
+            capture_source,
+            restore,
+            fast_cycle: flag("--diagnostics-fast-cycle"),
+            minimize: flag("--diagnostics-minimize"),
+            compact: flag("--diagnostics-compact"),
             native_events: BTreeMap::new(),
         }))
     }
@@ -90,8 +125,8 @@ impl Probe {
         self.deadline
     }
 
-    pub fn is_capturing(&self) -> bool {
-        self.capture.is_some()
+    pub fn is_capturing(&self, source: OpeningSource) -> bool {
+        self.capture.is_some() && self.capture_source == source
     }
 
     pub fn capture(
@@ -110,12 +145,51 @@ impl Probe {
         Ok(())
     }
 
-    pub fn splash(&mut self, kind: Splash, event: &str, visible: Duration) {
+    pub fn open_requested(
+        &mut self,
+        opening: Opening,
+        needs_show: bool,
+        system_animation: Option<bool>,
+        animate: bool,
+    ) {
         let _ = writeln!(
             self.log,
-            "splash={kind:?} event={event} visible_ms={}",
-            visible.as_millis()
+            "opening={:?} event=request age_us={} needs_show={needs_show} windows_animations={system_animation:?} animate={animate}",
+            opening.source,
+            opening.requested_at.elapsed().as_micros(),
         );
+    }
+
+    pub fn first_present(&mut self, opening: Opening, presented_at: Instant, splash: bool) {
+        let _ = writeln!(
+            self.log,
+            "opening={:?} event=first_present age_us={} splash={splash}",
+            opening.source,
+            presented_at
+                .duration_since(opening.requested_at)
+                .as_micros(),
+        );
+    }
+
+    pub fn splash(&mut self, source: OpeningSource, event: &str, visible: Duration) {
+        let _ = writeln!(
+            self.log,
+            "splash={:?} source={source:?} event={event} visible_ms={}",
+            source.kind(),
+            visible.as_millis(),
+        );
+    }
+
+    pub fn failure(&mut self, error: impl std::fmt::Display) {
+        let _ = writeln!(self.log, "diagnostics_error={error}");
+    }
+
+    pub fn compact(&self) -> bool {
+        self.compact
+    }
+
+    pub fn minimize(&self) -> bool {
+        self.minimize
     }
 
     pub fn native_event(&mut self, event: &'static str) {
@@ -126,19 +200,23 @@ impl Probe {
         &mut self,
         stats: Stats,
         visible: Option<bool>,
+        minimized: Option<bool>,
         causes: &[egui::RepaintCause],
     ) -> io::Result<Action> {
         let now = Instant::now();
-        let (phase, next, seconds, action) = match self.phase {
-            Phase::Skip => ("skip_request", Phase::Startup, 2, Action::SkipSplash),
-            Phase::Startup => ("startup", Phase::Visible, 6, Action::Wait),
-            Phase::Visible => ("visible_idle", Phase::Hidden, 6, Action::Hide),
-            Phase::Hidden => ("hidden", Phase::Restored, 2, Action::Restore),
-            Phase::Restored => ("restored", Phase::Restored, 0, Action::Exit),
+        let idle_ms = if self.fast_cycle { 750 } else { 6000 };
+        let repeat = || self.restore.map_or(Action::Wait, Action::Restore);
+        let (phase, next, millis, action) = match self.phase {
+            Phase::Skip => ("skip_request", Phase::Startup, 2000, Action::SkipSplash),
+            Phase::Startup => ("startup", Phase::Visible, idle_ms, Action::Wait),
+            Phase::Visible => ("visible_idle", Phase::Hidden, idle_ms, Action::Hide),
+            Phase::Hidden => ("hidden", Phase::Restored, 3000, repeat()),
+            Phase::Restored => ("restored", Phase::Repeated, 650, repeat()),
+            Phase::Repeated => ("repeated", Phase::Repeated, 0, Action::Exit),
         };
         writeln!(
             self.log,
-            "phase={phase} visible={visible:?} elapsed_ms={} frames={} raster_us={} present_us={} launch_splashes={} tray_splashes={} egui_requests={} native_requests={} native_events={:?} last_repaint_causes={causes:?}",
+            "phase={phase} visible={visible:?} minimized={minimized:?} elapsed_ms={} frames={} raster_us={} present_us={} launch_splashes={} tray_splashes={} egui_requests={} native_requests={} native_events={:?} last_repaint_causes={causes:?}",
             now.duration_since(self.since).as_millis(),
             stats.frames - self.prior.frames,
             (stats.raster - self.prior.raster).as_micros(),
@@ -152,7 +230,7 @@ impl Probe {
         self.phase = next;
         self.since = now;
         self.prior = stats;
-        self.deadline = now + Duration::from_secs(seconds);
+        self.deadline = now + Duration::from_millis(millis);
         Ok(action)
     }
 }

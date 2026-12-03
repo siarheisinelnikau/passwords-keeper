@@ -336,7 +336,7 @@ impl App {
                 self.busy = false;
                 self.update_status = Some("integrity_failed");
             }
-            Event::Activate => self.visible = true,
+            Event::Activate(_) => self.visible = true,
             Event::System(action) => match action {
                 SystemEvent::SessionLocked | SystemEvent::Lock => {
                     if self.screen == Screen::Unlock && self.busy && !self.locking {
@@ -344,7 +344,7 @@ impl App {
                     }
                     self.lock(ctx);
                 }
-                SystemEvent::Open => self.visible = true,
+                SystemEvent::Open(..) => self.visible = true,
                 SystemEvent::Quit => self.ask_quit(),
             },
             Event::Initialized(_)
