@@ -1,6 +1,6 @@
 //! Paints the vault introduction on the desktop's software renderer.
 
-use super::{App, Splash};
+use super::{App, Splash, appearance::surface};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Id, LayerId, Order, Painter, Pos2, Rect, Shape, Stroke,
     TextureHandle, TextureOptions, Vec2, pos2, vec2,
@@ -22,7 +22,14 @@ impl App {
         let canvas = ctx.content_rect();
         let opacity = 1. - phase(progress, HANDOFF_START, 1.);
         let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("vault_intro")));
-        painter.rect_filled(canvas, 0, ink([15, 20, 26], opacity));
+        let dark = self.prefs.dark;
+        let light_surface = surface(false);
+        let light_rgb = [light_surface.r(), light_surface.g(), light_surface.b()];
+        painter.rect_filled(
+            canvas,
+            0,
+            ink(if dark { [15, 20, 26] } else { light_rgb }, opacity),
+        );
 
         let nominal = vec2(ART_SIZE[0] as f32, ART_SIZE[1] as f32);
         let zoom = (canvas.width() / nominal.x).min(canvas.height() / nominal.y);
@@ -34,6 +41,20 @@ impl App {
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             ink([255, 255, 255], opacity),
         );
+        if !dark {
+            let mut wash = egui::Mesh::default();
+            for (position, alpha) in [(0., 1.), (0.40, 0.96), (0.56, 0.)] {
+                let x = art.left() + position * art.width();
+                let color = ink(light_rgb, alpha * opacity);
+                wash.colored_vertex(pos2(x, art.top()), color);
+                wash.colored_vertex(pos2(x, art.bottom()), color);
+            }
+            for left in [0, 2] {
+                wash.add_triangle(left, left + 1, left + 2);
+                wash.add_triangle(left + 1, left + 3, left + 2);
+            }
+            painter.add(Shape::mesh(wash));
+        }
 
         let center = art.min + art.size() * vec2(0.679, 0.487);
         let radius = art.height() * 0.319;
@@ -58,21 +79,21 @@ impl App {
             Align2::LEFT_TOP,
             "Passwords Keeper",
             FontId::proportional(44. * type_scale),
-            ink([238, 242, 247], opacity),
+            ink(if dark { [238, 242, 247] } else { [35, 44, 54] }, opacity),
         );
         painter.text(
             pos2(left, top + 60. * type_scale),
             Align2::LEFT_TOP,
             self.t(caption),
             FontId::proportional(18. * type_scale),
-            ink([190, 202, 215], opacity),
+            ink(if dark { [190, 202, 215] } else { [62, 79, 95] }, opacity),
         );
         painter.text(
             pos2(left, art.bottom() - 34. * type_scale),
             Align2::LEFT_BOTTOM,
             self.t("skip_splash"),
             FontId::proportional(13. * type_scale),
-            ink([170, 183, 197], opacity),
+            ink(if dark { [170, 183, 197] } else { [74, 91, 107] }, opacity),
         );
     }
 }

@@ -241,6 +241,10 @@ impl App {
     fn t(&self, key: &str) -> String {
         i18n::text(self.prefs.language, key).into()
     }
+
+    pub fn show_settings_for_capture(&mut self) {
+        self.settings_open = true;
+    }
     pub fn show(&mut self, ctx: &egui::Context) {
         self.apply_style(ctx);
         let language = self.prefs.language;
@@ -387,62 +391,106 @@ impl App {
     }
     fn home(&mut self, ctx: &egui::Context) {
         let dark = self.prefs.dark;
+        let empty = self.prefs.recent.is_empty();
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(44.);
-                ui.vertical_centered(|ui| {
-                    let width = ui.available_width().min(560.);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(width, 0.),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(width);
-                            ui.heading(RichText::new(self.t("vaults")).size(34.).strong());
-                            if self.prefs.recent.is_empty() {
-                                ui.label(RichText::new(self.t("no_recent")).color(muted(dark)));
-                            }
-                            ui.add_space(14.);
-                            ui.horizontal_wrapped(|ui| {
-                                for (label, create) in [("open", false), ("create", true)] {
-                                    let mut button = egui::Button::new(self.t(label))
-                                        .min_size(Vec2::new(148., 42.));
-                                    if !create {
-                                        button = button.fill(accent(dark));
-                                    }
-                                    if ui.add_enabled(!self.busy, button).clicked() {
-                                        self.busy = true;
-                                        self.effects.push(Effect::Choose(create));
-                                    }
+            let top = if empty {
+                ((ui.available_height() - 208.) * 0.46).max(24.)
+            } else {
+                32.
+            };
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(top);
+                    ui.vertical_centered(|ui| {
+                        let width = ui.available_width().min(560.);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(width, 0.),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(width);
+                                egui::Frame::new()
+                                    .fill(surface(dark))
+                                    .corner_radius(16)
+                                    .inner_margin(egui::Margin::symmetric(20, 28))
+                                    .show(ui, |ui| {
+                                        ui.set_width(width - 40.);
+                                        ui.vertical_centered(|ui| {
+                                            ui.heading(
+                                                RichText::new(self.t("vaults")).size(34.).strong(),
+                                            );
+                                            if empty {
+                                                ui.label(
+                                                    RichText::new(self.t("no_recent"))
+                                                        .color(muted(dark)),
+                                                );
+                                            }
+                                            ui.add_space(14.);
+                                            let gap = 10.;
+                                            let button_width =
+                                                ((ui.available_width() - gap) / 2.).clamp(0., 168.);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(2. * button_width + gap, 46.),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = gap;
+                                                    for (label, create) in
+                                                        [("open", false), ("create", true)]
+                                                    {
+                                                        let button =
+                                                            egui::Button::new(self.t(label))
+                                                                .fill(if create {
+                                                                    background(dark)
+                                                                } else {
+                                                                    ui.visuals().selection.bg_fill
+                                                                })
+                                                                .min_size(Vec2::new(
+                                                                    button_width,
+                                                                    46.,
+                                                                ));
+                                                        if ui
+                                                            .add_enabled(!self.busy, button)
+                                                            .clicked()
+                                                        {
+                                                            self.busy = true;
+                                                            self.effects
+                                                                .push(Effect::Choose(create));
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                if empty {
+                                    return;
                                 }
-                            });
-                            if self.prefs.recent.is_empty() {
-                                return;
-                            }
-                            ui.add_space(30.);
-                            ui.label(RichText::new(self.t("recent")).strong());
-                            ui.separator();
-                            for path in &self.prefs.recent {
-                                let filename =
-                                    path.file_name().unwrap_or_default().to_string_lossy();
-                                let folder = path.parent().unwrap_or(path).display();
-                                let response = ui
-                                    .add_sized(
-                                        [ui.available_width(), 48.],
-                                        egui::Button::new(format!("{filename}\n{folder}"))
-                                            .wrap_mode(egui::TextWrapMode::Truncate),
-                                    )
-                                    .on_hover_text(path.display().to_string());
-                                if response.clicked() && !self.busy {
-                                    self.path = Some(path.clone());
-                                    self.new_vault = false;
-                                    self.screen = Screen::Unlock;
-                                    self.error = None;
-                                }
-                            }
-                        },
-                    );
+                                ui.add_space(24.);
+                                ui.vertical(|ui| {
+                                    ui.set_width(width);
+                                    ui.label(RichText::new(self.t("recent")).strong());
+                                    for path in &self.prefs.recent {
+                                        let filename =
+                                            path.file_name().unwrap_or_default().to_string_lossy();
+                                        let folder = path.parent().unwrap_or(path).display();
+                                        let response = ui
+                                            .add_sized(
+                                                [width, 48.],
+                                                egui::Button::new(format!("{filename}\n{folder}"))
+                                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                            )
+                                            .on_hover_text(path.display().to_string());
+                                        if response.clicked() && !self.busy {
+                                            self.path = Some(path.clone());
+                                            self.new_vault = false;
+                                            self.screen = Screen::Unlock;
+                                            self.error = None;
+                                        }
+                                    }
+                                });
+                            },
+                        );
+                    });
                 });
-            });
         });
     }
     fn unlock(&mut self, ctx: &egui::Context) {
@@ -1319,6 +1367,48 @@ mod tests {
             },
         );
     }
+    #[test]
+    fn appearance_selection_survives_reload_and_missing_choice_defaults_to_dark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(Settings::load(&path).dark);
+        std::fs::write(&path, r#"{"startup_updates":false,"idle_minutes":11}"#).unwrap();
+        assert!(Settings::load(&path).dark);
+
+        let (sender, _commands) = mpsc::channel();
+        for (key, dark) in [("light", false), ("dark", true)] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(sender.clone(), Settings::load(&path));
+            app.settings_open = true;
+            for _ in 0..3 {
+                settings_frame(&mut app, &ctx, vec![]);
+            }
+            let position = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(key)))
+                .unwrap()
+                .center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            settings_frame(
+                &mut app,
+                &ctx,
+                vec![egui::Event::PointerMoved(position), click(true)],
+            );
+            settings_frame(&mut app, &ctx, vec![click(false)]);
+            let [Effect::SavePreferences(prefs)] = app.effects.as_slice() else {
+                panic!("Selecting an appearance must save it");
+            };
+            prefs.save(&path).unwrap();
+            let saved = Settings::load(&path);
+            assert_eq!(saved.dark, dark);
+            assert_eq!(saved.idle_minutes, 11);
+        }
+    }
+
     #[test]
     fn splash_checkboxes_save_independently_and_preserve_legacy_preferences() {
         let dir = tempfile::tempdir().unwrap();

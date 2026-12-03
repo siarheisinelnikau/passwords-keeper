@@ -1,5 +1,6 @@
 mod intro_capture;
 mod lifecycle_probe;
+mod window_placement;
 
 use crate::{
     instance::Primary,
@@ -19,6 +20,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use window_placement::WindowPlacement;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -90,6 +92,7 @@ struct Intro {
 #[derive(Default)]
 struct WindowChanges {
     size: Option<winit::dpi::PhysicalSize<u32>>,
+    position: Option<winit::dpi::PhysicalPosition<i32>>,
     cursor: Option<winit::dpi::PhysicalPosition<f64>>,
 }
 
@@ -97,6 +100,7 @@ impl WindowChanges {
     fn changed(&mut self, event: &WindowEvent) -> bool {
         match event {
             WindowEvent::Resized(size) => self.size.replace(*size) != Some(*size),
+            WindowEvent::Moved(position) => self.position.replace(*position) != Some(*position),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor.replace(*position) != Some(*position)
             }
@@ -152,7 +156,11 @@ pub fn run(
     });
     let prefs = Settings::load(settings);
     let mut app = App::new(worker.sender.clone(), prefs);
+    let manage_placement = !probe.as_ref().is_some_and(Probe::compact);
     app.visible = !start_in_tray;
+    if probe.as_ref().is_some_and(Probe::show_settings) {
+        app.show_settings_for_capture();
+    }
     let context = egui::Context::default();
     let wake_proxy = proxy.clone();
     context.set_request_repaint_callback(move |info| {
@@ -169,6 +177,8 @@ pub fn run(
         buffer_context: None,
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
         window_changes: WindowChanges::default(),
+        placement: WindowPlacement::load(settings),
+        manage_placement,
         ctx: context,
         app,
         proxy,
@@ -207,6 +217,8 @@ struct Desktop {
     buffer_context: Option<softbuffer::Context<Arc<Window>>>,
     renderer: EguiSoftwareRender,
     window_changes: WindowChanges,
+    placement: WindowPlacement,
+    manage_placement: bool,
     ctx: egui::Context,
     app: App,
     proxy: EventLoopProxy<Event>,
@@ -232,6 +244,20 @@ struct Desktop {
     pending_paste: Option<(u64, passwords_keeper::security::Secret)>,
 }
 impl Desktop {
+    fn save_placement(&mut self) {
+        if !self.manage_placement {
+            return;
+        }
+        if let Some(window) = &self.window {
+            self.placement.observe(window);
+        }
+        if let Err(error) = self.placement.save()
+            && let Some(probe) = &mut self.probe
+        {
+            probe.failure(error);
+        }
+    }
+
     fn begin_opening(&mut self, opening: Opening, needs_show: bool) {
         let system_animation = needs_show.then(client_animations_enabled).flatten();
         let animate = needs_show
@@ -389,6 +415,7 @@ impl Desktop {
                     self.preferences.save(prefs);
                 }
                 Effect::Hide => {
+                    self.save_placement();
                     self.app.visible = false;
                     self.splash = None;
                     self.splash_handoff = None;
@@ -498,15 +525,18 @@ impl Desktop {
             &output.textures_delta,
             output.pixels_per_point,
         );
-        let capture = splash
+        let capture_intro = splash
             .map(|(source, _)| source)
             .or(self.splash_handoff.map(|(source, _, _)| source))
-            .filter(|&source| {
+            .is_some_and(|source| {
                 self.probe
                     .as_ref()
                     .is_some_and(|probe| probe.is_capturing(source))
-            })
-            .map(|_| bytemuck::cast_slice(pixels).to_vec());
+            });
+        let capture_view =
+            splash.is_none() && self.probe.as_ref().is_some_and(Probe::capture_view_now);
+        let capture =
+            (capture_intro || capture_view).then(|| bytemuck::cast_slice(pixels).to_vec());
         self.raster_time += start.elapsed();
         let present = Instant::now();
         buffer.present()?;
@@ -522,6 +552,9 @@ impl Desktop {
             && let Some(probe) = &mut self.probe
         {
             probe.capture(presented_at, size, pixels, splash.is_none())?;
+        }
+        if splash.is_none() && self.probe.as_mut().is_some_and(Probe::view_presented) {
+            self.redraw();
         }
         if let Some((source, progress)) = splash
             && let Some(intro) = &mut self.splash
@@ -568,12 +601,14 @@ impl ApplicationHandler<Event> for Desktop {
         let size = if compact { (980., 640.) } else { (1160., 780.) };
         let attributes = Window::default_attributes()
             .with_title("Passwords Keeper")
-            .with_visible(self.app.visible)
+            .with_visible(false)
             .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(980., 640.))
             .with_window_icon(icon);
         let setup = (|| -> Result<(), Box<dyn std::error::Error>> {
             let window = Arc::new(event_loop.create_window(attributes)?);
+            if self.manage_placement {
+                self.placement.restore(&window);
+            }
             let buffer_context = softbuffer::Context::new(window.clone())?;
             let surface = softbuffer::Surface::new(&buffer_context, window.clone())?;
             self.state = Some(egui_winit::State::new(
@@ -586,6 +621,9 @@ impl ApplicationHandler<Event> for Desktop {
             ));
             self.surface = Some(surface);
             self.buffer_context = Some(buffer_context);
+            if self.app.visible {
+                window.set_visible(true);
+            }
             self.window = Some(window);
             self.start_monitor()?;
             self.frame(event_loop)
@@ -646,8 +684,13 @@ impl ApplicationHandler<Event> for Desktop {
             self.occluded = false;
             if let Some(window) = &self.window {
                 if needs_show {
+                    if window.is_minimized() == Some(true) {
+                        window.set_minimized(false);
+                    }
+                    if self.manage_placement {
+                        self.placement.restore(window);
+                    }
                     window.set_visible(true);
-                    window.set_minimized(false);
                 }
                 window.focus_window();
             }
@@ -678,6 +721,11 @@ impl ApplicationHandler<Event> for Desktop {
             return;
         }
         match &event {
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                if let Some(window) = &self.window {
+                    self.placement.observe(window);
+                }
+            }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed()
@@ -759,6 +807,9 @@ impl ApplicationHandler<Event> for Desktop {
                 .window
                 .as_ref()
                 .and_then(|window| window.is_minimized());
+            if let Some(window) = &self.window {
+                probe.window_bounds(window);
+            }
             match probe.advance(stats, visible, minimized, &self.ctx.repaint_causes()) {
                 Ok(Action::Wait) => {}
                 Ok(Action::SkipSplash) => {
@@ -795,6 +846,7 @@ impl ApplicationHandler<Event> for Desktop {
                     }
                 }
                 Ok(Action::Exit) | Err(_) => {
+                    self.save_placement();
                     self.probe = None;
                     event_loop.exit();
                     return;
@@ -836,6 +888,7 @@ impl ApplicationHandler<Event> for Desktop {
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.save_placement();
         self.app.clipboard = None;
         self.clipboard_worker = None;
         self.worker = None;

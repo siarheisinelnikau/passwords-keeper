@@ -38,8 +38,16 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 5.;
                         ui.heading(RichText::new(t("appearance")).size(21.));
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.prefs.dark, false, t("light"));
-                            ui.selectable_value(&mut self.prefs.dark, true, t("dark"));
+                            for (dark, key) in [(false, "light"), (true, "dark")] {
+                                let response =
+                                    ui.selectable_value(&mut self.prefs.dark, dark, t(key));
+                                #[cfg(test)]
+                                ctx.data_mut(|data| {
+                                    data.insert_temp(egui::Id::new(key), response.rect)
+                                });
+                                #[cfg(not(test))]
+                                let _ = response;
+                            }
                         });
                         egui::ComboBox::from_label(t("language"))
                             .selected_text(self.prefs.language.name())

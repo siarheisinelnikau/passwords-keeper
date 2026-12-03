@@ -21,6 +21,8 @@ pub struct Probe {
     fast_cycle: bool,
     minimize: bool,
     compact: bool,
+    view_remaining: u8,
+    show_settings: bool,
     native_events: BTreeMap<&'static str, u64>,
 }
 
@@ -105,6 +107,24 @@ impl Probe {
                 Capture::start(dir.into())
             })
             .transpose()?;
+        let view = args
+            .iter()
+            .position(|arg| arg == "--diagnostics-view")
+            .map(|index| args.get(index + 1).and_then(|value| value.to_str()));
+        let show_settings = match view {
+            None | Some(Some("home")) => false,
+            Some(Some("settings")) => true,
+            _ => {
+                return Err(io::Error::other(
+                    "Expected home or settings for diagnostics view",
+                ));
+            }
+        };
+        let view_remaining = if view.is_some() && capture.is_some() {
+            3
+        } else {
+            0
+        };
         Ok(Some(Self {
             log,
             deadline: since + Duration::from_millis(if skip { 340 } else { 2800 }),
@@ -117,6 +137,8 @@ impl Probe {
             fast_cycle: flag("--diagnostics-fast-cycle"),
             minimize: flag("--diagnostics-minimize"),
             compact: flag("--diagnostics-compact"),
+            view_remaining,
+            show_settings,
             native_events: BTreeMap::new(),
         }))
     }
@@ -126,7 +148,20 @@ impl Probe {
     }
 
     pub fn is_capturing(&self, source: OpeningSource) -> bool {
-        self.capture.is_some() && self.capture_source == source
+        self.capture.is_some() && self.view_remaining == 0 && self.capture_source == source
+    }
+
+    pub fn capture_view_now(&self) -> bool {
+        self.view_remaining == 1
+    }
+
+    pub fn view_presented(&mut self) -> bool {
+        self.view_remaining = self.view_remaining.saturating_sub(1);
+        self.view_remaining > 0
+    }
+
+    pub fn show_settings(&self) -> bool {
+        self.show_settings
     }
 
     pub fn capture(
@@ -182,6 +217,21 @@ impl Probe {
 
     pub fn failure(&mut self, error: impl std::fmt::Display) {
         let _ = writeln!(self.log, "diagnostics_error={error}");
+    }
+
+    pub fn window_bounds(&mut self, window: &winit::window::Window) {
+        if let Ok(position) = window.outer_position() {
+            let size = window.outer_size();
+            let _ = writeln!(
+                self.log,
+                "window x={} y={} width={} height={} scale={}",
+                position.x,
+                position.y,
+                size.width,
+                size.height,
+                window.scale_factor(),
+            );
+        }
     }
 
     pub fn compact(&self) -> bool {

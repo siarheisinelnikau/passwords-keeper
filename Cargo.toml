@@ -1,6 +1,6 @@
 [package]
 name = "passwords-keeper"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/siarheisinelnikau/passwords-keeper"
@@ -44,7 +44,7 @@ hex-literal = { path = "vendor/hex-literal" }
 argon2 = { path = "vendor/argon2" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Security"] }
 
 [build-dependencies]
 winresource = "0.1"

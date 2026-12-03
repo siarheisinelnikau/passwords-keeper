@@ -12,15 +12,19 @@ Use **Show splash screen on launch** in **Settings → Appearance** for an ordin
 
 Click, tap, or press a key to skip the vault animation. Passwords Keeper opens immediately when **Reduce motion** is on or Windows animation effects are off.
 
+Choose **Dark** or **Light** in **Settings → Appearance**. Dark is the default for a fresh profile. Passwords Keeper remembers the main window's position and size and fits it within the available desktop when the display layout changes.
+
 ## Screenshots
 
 ![Startup animation with the steel vault doors open around masked password cards](docs/screenshots/launch.jpg)
 
-![Home screen with Open vault and Create vault actions](docs/screenshots/home.png)
+![Dark home screen with centred Open vault and Create vault actions](docs/screenshots/home-dark.jpg)
+
+![Light home screen with centred Open vault and Create vault actions](docs/screenshots/home-light.jpg)
 
 ![Vault workspace with an example entry and a masked password](docs/screenshots/vault.png)
 
-![Settings in the light theme, showing both splash controls, security, and updates](docs/screenshots/settings.png)
+![Settings in the light theme, showing both splash controls, security, and updates](docs/screenshots/settings-light.jpg)
 
 ## Build and verify
 
@@ -35,7 +39,7 @@ cargo test --locked --all-targets -- --test-threads 2
 
 The package script writes the executable and its SHA-256 file to `dist`. With Pillow installed, `python tools/verify_package.py <path-to-exe>` checks the Windows machine type, GUI subsystem, runtime imports, and embedded icon.
 
-The screenshots come from the production software renderer with an in-memory sample vault. To reproduce them, set `PASSWORDS_KEEPER_CAPTURE_DIR` to an output directory and run `cargo test --locked --bin passwords-keeper ui::capture::capture_screens -- --exact --ignored`.
+The screenshots come from the production software renderer. The vault workspace shows an in-memory sample. To reproduce that view, set `PASSWORDS_KEEPER_CAPTURE_DIR` to an output directory and run `cargo test --locked --bin passwords-keeper ui::capture::capture_screens -- --exact --ignored`.
 
 ## License
 
