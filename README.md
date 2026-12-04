@@ -10,13 +10,13 @@ Use **Settings → Updates** to see your version, control startup checks, or che
 
 Use **Show splash screen on launch** in **Settings → Appearance** for an ordinary launch, including opening the executable or a shortcut while Passwords Keeper is hidden. **Show splash screen when opening from tray** applies to clicking the tray icon or choosing **Open** from its menu. An ordinary launch shows the splash by default. Launch the executable with `--tray` to start quietly in the notification area.
 
-Click, tap, or press a key to skip the vault animation. Passwords Keeper opens immediately when **Reduce motion** is on or Windows animation effects are off.
+The splash screen shows a steel padlock that its key unlocks before the vault screen opens from the keyhole. Click, tap, or press a key to go straight to its ending. Passwords Keeper opens immediately when **Reduce motion** is on or Windows animation effects are off.
 
 Choose **Dark** or **Light** in **Settings → Appearance**. Dark is the default for a fresh profile. Passwords Keeper remembers the main window's position and size and fits it within the available desktop when the display layout changes.
 
 ## Screenshots
 
-![Startup animation with the steel vault doors open around masked password cards](docs/screenshots/launch.jpg)
+![Splash screen with the unlocked steel padlock, the app name and a row of password dots resolved into a check](docs/screenshots/launch.jpg)
 
 ![Dark home screen with centred Open vault and Create vault actions](docs/screenshots/home-dark.jpg)
 

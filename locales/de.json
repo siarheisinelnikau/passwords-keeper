@@ -1,9 +1,6 @@
 {
-  "skip_splash": "Zum Überspringen klicken oder eine Taste drücken",
-  "opening": "Wird geöffnet…",
   "splash_on_launch": "Startbildschirm beim Start anzeigen",
   "splash_from_tray": "Startbildschirm beim Öffnen aus dem Infobereich anzeigen",
-  "starting": "Wird gestartet…",
   "tagline": "Ihre Passwörter. Ihre Datei.",
   "vaults": "Ihre Tresore",
   "create": "Tresor erstellen",

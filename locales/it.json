@@ -1,9 +1,6 @@
 {
-  "skip_splash": "Fai clic o premi un tasto per saltare",
-  "opening": "Apertura in corso…",
   "splash_on_launch": "Mostra la schermata iniziale all’avvio",
   "splash_from_tray": "Mostra la schermata iniziale all’apertura dall’area di notifica",
-  "starting": "Avvio in corso…",
   "tagline": "Le tue password. Il tuo file.",
   "vaults": "Le tue casseforti",
   "create": "Crea cassaforte",

@@ -1,22 +1,22 @@
 //! Captures the real views through the CPU renderer using an in-memory demo.
 
-use super::{App, Event, Response, Settings, Splash};
+use super::{App, Event, Response, Settings, SplashMoment};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use flate2::{Compression, Crc, write::ZlibEncoder};
 use passwords_keeper::vault::{Catalog, EntryDraft, EntrySummary, GroupSummary};
-use std::{fs, io::Write, path::Path, sync::mpsc};
+use std::{fs, io::Write, path::Path, sync::mpsc, time::Duration};
 use uuid::Uuid;
 
 #[test]
 #[ignore = "opt-in screenshot capture with PASSWORDS_KEEPER_CAPTURE_DIR"]
 fn capture_screens() {
     let output = std::env::var_os("PASSWORDS_KEEPER_CAPTURE_DIR").unwrap();
-    let output = Path::new(&output);
-    fs::create_dir_all(output).unwrap();
+    let dir = Path::new(&output);
+    fs::create_dir_all(dir).unwrap();
     for (name, width, height, dark, splash) in [
-        ("launch-start", 1160, 780, true, Some(0.)),
-        ("launch", 1160, 780, true, Some(0.73)),
-        ("launch-handoff", 1160, 780, true, Some(0.92)),
+        ("launch-start", 1160, 780, true, Some(480)),
+        ("launch", 1160, 780, true, Some(1000)),
+        ("launch-handoff", 1160, 780, true, Some(1550)),
         ("home", 1160, 780, true, None),
         ("vault", 1160, 780, true, None),
         ("settings", 980, 740, false, None),
@@ -49,8 +49,11 @@ fn capture_screens() {
                     ..Default::default()
                 },
                 |ctx| {
-                    if let Some(progress) = splash {
-                        app.show_splash(ctx, Splash::Launch, progress);
+                    if let Some(millis) = splash {
+                        app.show_splash(
+                            ctx,
+                            SplashMoment::new(Duration::from_millis(millis), None),
+                        );
                     } else {
                         app.show(ctx);
                     }
@@ -63,7 +66,7 @@ fn capture_screens() {
                 output.pixels_per_point,
             );
         }
-        write_png(&output.join(format!("{name}.png")), width, height, &pixels);
+        write_png(&dir.join(format!("{name}.png")), width, height, &pixels);
     }
 }
 

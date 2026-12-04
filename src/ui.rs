@@ -15,7 +15,9 @@ use passwords_keeper::{
     vault::{Catalog, EntryDraft, search},
 };
 use session::error_key;
-pub(crate) use splash::REVEAL_COMPLETE as SPLASH_REVEAL;
+pub(crate) use splash::{
+    DISMISS_DURATION as SPLASH_DISMISS, DURATION as SPLASH_DURATION, Moment as SplashMoment,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -173,6 +175,8 @@ pub struct App {
     pub last_activity: Instant,
     pub close_requested: bool,
     pub clipboard: Option<mpsc::Sender<passwords_keeper::service::ClipboardCommand>>,
+    /// The app is stepped back behind the intro's iris.
+    content_scaled: bool,
 }
 impl App {
     pub fn new(worker: mpsc::Sender<Command>, prefs: Settings) -> Self {
@@ -227,6 +231,7 @@ impl App {
             last_activity: Instant::now(),
             close_requested: false,
             clipboard: None,
+            content_scaled: false,
         };
         if result.prefs.startup_updates {
             result.checking = true;
@@ -246,6 +251,7 @@ impl App {
         self.settings_open = true;
     }
     pub fn show(&mut self, ctx: &egui::Context) {
+        self.restore_content(ctx);
         self.apply_style(ctx);
         let language = self.prefs.language;
         let t = |key: &str| i18n::text(language, key).to_string();
@@ -1315,7 +1321,7 @@ mod capture;
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn harness() -> (App, mpsc::Receiver<Command>, egui::Context) {
+    pub(super) fn harness() -> (App, mpsc::Receiver<Command>, egui::Context) {
         let (tx, rx) = mpsc::channel();
         let prefs = Settings {
             startup_updates: false,

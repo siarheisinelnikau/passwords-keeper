@@ -17,11 +17,7 @@ pub(super) fn apply_style(ctx: &egui::Context, dark: bool, reduced_motion: bool)
         Color32::from_rgb(249, 250, 252)
     };
     style.visuals.faint_bg_color = surface(dark);
-    style.visuals.override_text_color = Some(if dark {
-        Color32::from_rgb(232, 236, 241)
-    } else {
-        Color32::from_rgb(35, 44, 54)
-    });
+    style.visuals.override_text_color = Some(text(dark));
     style.visuals.selection.bg_fill = if dark {
         Color32::from_rgb(55, 74, 86)
     } else {
@@ -39,7 +35,7 @@ pub(super) fn apply_style(ctx: &egui::Context, dark: bool, reduced_motion: bool)
     };
     style.visuals.widgets.active.bg_fill = style.visuals.selection.bg_fill;
     style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(
-        1.,
+        1_f32,
         if dark {
             Color32::from_rgb(90, 105, 121)
         } else {
@@ -89,6 +85,13 @@ pub(super) fn surface(dark: bool) -> Color32 {
         Color32::from_rgb(32, 38, 45)
     } else {
         Color32::from_rgb(239, 242, 246)
+    }
+}
+pub(super) fn text(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(232, 236, 241)
+    } else {
+        Color32::from_rgb(35, 44, 54)
     }
 }
 pub(super) fn accent(dark: bool) -> Color32 {

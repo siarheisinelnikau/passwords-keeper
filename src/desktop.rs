@@ -4,7 +4,10 @@ mod window_placement;
 
 use crate::{
     instance::Primary,
-    ui::{App, Effect, Event, Splash, appearance::ICON_RGBA},
+    ui::{
+        App, Effect, Event, SPLASH_DISMISS, SPLASH_DURATION, Splash, SplashMoment,
+        appearance::ICON_RGBA,
+    },
 };
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use lifecycle_probe::{Action, Probe, Stats};
@@ -28,9 +31,13 @@ use winit::{
     window::{Window, WindowId},
 };
 
-// Brief, frame-paced motion gives the software renderer time to return to the event loop.
-const SPLASH_DURATION: Duration = Duration::from_millis(1880);
-const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(32);
+// Frame-paced motion gives the software renderer time to return to the event loop.
+const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+// The intro's clock starts after this many frames in a row arrive this close together, or after
+// the limit at the latest.
+const SETTLE_FRAMES: u32 = 3;
+const SETTLE_GAP: Duration = Duration::from_millis(45);
+const SETTLE_LIMIT: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpeningSource {
@@ -84,7 +91,14 @@ impl Opening {
 
 struct Intro {
     source: OpeningSource,
+    /// The first frame of the intro reached the window at this time.
     first_presented: Option<Instant>,
+    last_presented: Option<Instant>,
+    steady_frames: u32,
+    /// The intro's clock runs from this time, once the window shows frames steadily.
+    started: Option<Instant>,
+    /// A click, a key or a tap asked to end the intro at this time.
+    dismissed_at: Option<Instant>,
     redraw_at: Option<Instant>,
     revealed: bool,
 }
@@ -120,18 +134,60 @@ impl Intro {
         Self {
             source,
             first_presented: None,
+            last_presented: None,
+            steady_frames: 0,
+            started: None,
+            dismissed_at: None,
             redraw_at: None,
             revealed: false,
         }
     }
 
-    fn progress(&self, now: Instant) -> f32 {
-        self.first_presented.map_or(0., |first| {
-            now.duration_since(first).as_secs_f32() / SPLASH_DURATION.as_secs_f32()
-        })
+    /// Notes a presented frame. The clock starts once frames arrive steadily, so that a window
+    /// that is still opening does not swallow the start of the intro.
+    fn presented(&mut self, at: Instant) {
+        let first = *self.first_presented.get_or_insert(at);
+        if self.started.is_none() {
+            let steady = self
+                .last_presented
+                .is_some_and(|last| at.saturating_duration_since(last) <= SETTLE_GAP);
+            self.steady_frames = if steady { self.steady_frames + 1 } else { 0 };
+            if self.steady_frames >= SETTLE_FRAMES
+                || at.saturating_duration_since(first) >= SETTLE_LIMIT
+            {
+                self.started = Some(at);
+            }
+        }
+        self.last_presented = Some(at);
     }
 
-    fn handoff(self, reason: &'static str) -> Option<(OpeningSource, Instant, &'static str)> {
+    /// The point of the intro by the wall clock, so a late paint skips frames instead of
+    /// stretching it.
+    fn moment(&self, now: Instant) -> SplashMoment {
+        SplashMoment::new(
+            self.started
+                .map_or(Duration::ZERO, |start| now.saturating_duration_since(start)),
+            self.dismissed_at
+                .map(|at| now.saturating_duration_since(at)),
+        )
+    }
+
+    /// When the intro will have played out, in full or through the ending a dismissal started.
+    fn end(&self) -> Option<Instant> {
+        let full = self.started.map(|start| start + SPLASH_DURATION);
+        let ending = self.dismissed_at.map(|at| at + SPLASH_DISMISS);
+        match (full, ending) {
+            (Some(full), Some(ending)) => Some(full.min(ending)),
+            (full, ending) => full.or(ending),
+        }
+    }
+
+    fn handoff(self) -> Option<(OpeningSource, Instant, &'static str)> {
+        let reason = if self.dismissed_at.is_some() {
+            "skip"
+        } else {
+            "complete"
+        };
         self.first_presented
             .map(|first| (self.source, first, reason))
     }
@@ -312,8 +368,17 @@ impl Desktop {
         self.monitor = Some(monitor);
     }
 
-    fn dismiss_splash(&mut self, reason: &'static str) {
-        self.splash_handoff = self.splash.take().and_then(|intro| intro.handoff(reason));
+    /// Runs the ending of a visible intro at once; an intro that has not been seen yet is dropped.
+    fn dismiss_splash(&mut self) {
+        match &mut self.splash {
+            Some(intro) if intro.first_presented.is_some() => {
+                intro.dismissed_at.get_or_insert_with(Instant::now);
+            }
+            _ => {
+                self.splash = None;
+                self.splash_handoff = None;
+            }
+        }
     }
 
     fn redraw(&self) {
@@ -469,13 +534,10 @@ impl Desktop {
         let splash = self
             .splash
             .as_ref()
-            .map(|intro| (intro.source, intro.progress(now)));
+            .map(|intro| (intro.source, intro.moment(now)));
         let splash = match splash {
-            Some((_, progress)) if progress >= 1. => {
-                self.splash_handoff = self
-                    .splash
-                    .take()
-                    .and_then(|intro| intro.handoff("complete"));
+            Some((_, moment)) if moment.finished() => {
+                self.splash_handoff = self.splash.take().and_then(Intro::handoff);
                 None
             }
             frame => frame,
@@ -486,8 +548,8 @@ impl Desktop {
             input.events.clear();
         }
         let mut output = self.ctx.run(input, |ctx| {
-            if let Some((source, progress)) = splash {
-                self.app.show_splash(ctx, source.kind(), progress);
+            if let Some((_, moment)) = splash {
+                self.app.show_splash(ctx, moment);
             } else {
                 self.app.show(ctx);
             }
@@ -556,10 +618,10 @@ impl Desktop {
         if splash.is_none() && self.probe.as_mut().is_some_and(Probe::view_presented) {
             self.redraw();
         }
-        if let Some((source, progress)) = splash
+        if let Some((source, moment)) = splash
             && let Some(intro) = &mut self.splash
         {
-            let first = *intro.first_presented.get_or_insert_with(|| {
+            if intro.first_presented.is_none() {
                 match source.kind() {
                     Splash::Launch => self.launch_splashes += 1,
                     Splash::Tray => self.tray_splashes += 1,
@@ -567,16 +629,18 @@ impl Desktop {
                 if let Some(probe) = &mut self.probe {
                     probe.splash(source, "first", Duration::ZERO);
                 }
-                presented_at
-            });
-            if progress >= crate::ui::SPLASH_REVEAL && !intro.revealed {
+            }
+            intro.presented(presented_at);
+            let first = intro.first_presented.unwrap_or(presented_at);
+            if moment.reveals() && !intro.revealed {
                 intro.revealed = true;
                 if let Some(probe) = &mut self.probe {
                     probe.splash(source, "reveal", presented_at.duration_since(first));
                 }
             }
-            intro.redraw_at =
-                Some((presented_at + SPLASH_FRAME_INTERVAL).min(first + SPLASH_DURATION));
+            // Pace frames from the start of this one, so a slow frame is followed at once.
+            let next = now + SPLASH_FRAME_INTERVAL;
+            intro.redraw_at = Some(intro.end().map_or(next, |end| next.min(end)));
         } else if let Some((source, start, reason)) = self.splash_handoff.take()
             && let Some(probe) = &mut self.probe
         {
@@ -706,7 +770,7 @@ impl ApplicationHandler<Event> for Desktop {
     ) {
         if self.splash.is_some() {
             if dismisses_splash(&event) {
-                self.dismiss_splash("skip");
+                self.dismiss_splash();
                 self.redraw();
                 return;
             }
@@ -940,6 +1004,51 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn the_clock_starts_once_frames_arrive_steadily() {
+        let shown = Instant::now();
+        let ms = |millis| shown + Duration::from_millis(millis);
+        let mut steady = Intro::new(OpeningSource::ColdLaunch);
+        for millis in [0, 120, 136, 152, 168] {
+            assert!(steady.started.is_none());
+            steady.presented(ms(millis));
+        }
+        assert_eq!(steady.started, Some(ms(168)));
+        assert_eq!(
+            steady.moment(ms(168)),
+            SplashMoment::new(Duration::ZERO, None)
+        );
+        let mut slow = Intro::new(OpeningSource::ColdLaunch);
+        for millis in [0, 100, 200, 300] {
+            slow.presented(ms(millis));
+        }
+        assert!(slow.started.is_none());
+        slow.presented(ms(400));
+        assert_eq!(slow.started, Some(ms(400)));
+    }
+    #[test]
+    fn a_dismissal_runs_the_ending_from_the_wall_clock() {
+        let first = Instant::now();
+        let mut intro = Intro::new(OpeningSource::ColdLaunch);
+        assert_eq!(
+            intro.moment(first + SPLASH_DURATION),
+            SplashMoment::new(Duration::ZERO, None)
+        );
+        assert_eq!(intro.end(), None);
+        intro.first_presented = Some(first);
+        intro.started = Some(first);
+        assert_eq!(intro.end(), Some(first + SPLASH_DURATION));
+        // A late paint jumps to the end rather than drawing the frames it missed.
+        assert!(!intro.moment(first + Duration::from_millis(900)).finished());
+        assert!(intro.moment(first + SPLASH_DURATION).finished());
+        let at = first + Duration::from_millis(300);
+        intro.dismissed_at = Some(at);
+        assert_eq!(intro.end(), Some(at + SPLASH_DISMISS));
+        assert!(intro.moment(at + SPLASH_DISMISS / 2).reveals());
+        assert!(!intro.moment(at + SPLASH_DISMISS / 2).finished());
+        assert!(intro.moment(at + SPLASH_DISMISS).finished());
+        assert_eq!(intro.handoff().map(|(_, _, reason)| reason), Some("skip"));
     }
     #[test]
     fn unchanged_resize_messages_do_not_request_repaint() {
